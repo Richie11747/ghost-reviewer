@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runHook, selectRules } from "../src/hook.ts";
+import { pruneOldSessions, runHook, selectRules } from "../src/hook.ts";
 import type { Rule, RulesFile } from "../src/types.ts";
 
 function rule(id: string, globs: string[], weight: number, status: Rule["status"] = "active"): Rule {
@@ -84,6 +84,16 @@ test("silent when nothing applies", () => {
   assert.equal(runHook({ cwd: root, tool_input: { file_path: join(root, ".claude", "ghost", "rules.json") } }, env), null);
   const noRules = mkdtempSync(join(tmpdir(), "ghost-none-"));
   assert.equal(runHook({ cwd: noRules, tool_input: { file_path: join(noRules, "src", "api", "x.ts") } }, { projectDir: noRules }), null);
+});
+
+test("prunes session state older than a week", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ghost-state-"));
+  writeFileSync(join(dir, "old.json"), "{}");
+  writeFileSync(join(dir, "new.json"), "{}");
+  const twoWeeksAgo = new Date(Date.now() - 14 * 86_400_000);
+  utimesSync(join(dir, "old.json"), twoWeeksAgo, twoWeeksAgo);
+  pruneOldSessions(dir);
+  assert.deepEqual(readdirSync(dir), ["new.json"]);
 });
 
 test("honours hookMaxRules and relative paths", () => {

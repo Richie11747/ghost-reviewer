@@ -1,5 +1,5 @@
 // src/hook.ts
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
@@ -159,6 +159,17 @@ function alreadyInjected(sessionId, key, stateDir) {
     return false;
   }
 }
+var WEEK_MS = 7 * 864e5;
+function pruneOldSessions(stateDir, now = Date.now()) {
+  try {
+    for (const name of readdirSync(stateDir)) {
+      if (!name.endsWith(".json")) continue;
+      const f = join(stateDir, name);
+      if (now - statSync(f).mtimeMs > WEEK_MS) unlinkSync(f);
+    }
+  } catch {
+  }
+}
 function markInjected(sessionId, key, stateDir) {
   if (!sessionId) return;
   const file = seenFile(sessionId, stateDir);
@@ -166,6 +177,7 @@ function markInjected(sessionId, key, stateDir) {
   try {
     seen = JSON.parse(readFileSync(file, "utf8"));
   } catch {
+    pruneOldSessions(stateDir);
   }
   seen[key] = true;
   mkdirSync(stateDir, { recursive: true });
@@ -208,6 +220,7 @@ if (process.argv[1] && /hook\.(mjs|ts|js)$/.test(process.argv[1])) main();
 export {
   findRulesRoot,
   formatContext,
+  pruneOldSessions,
   runHook,
   selectRules
 };

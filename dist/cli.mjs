@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { existsSync as existsSync3, readFileSync as readFileSync3, rmSync as rmSync2 } from "node:fs";
+import { existsSync as existsSync4, readFileSync as readFileSync4, rmSync as rmSync2 } from "node:fs";
 
 // src/store.ts
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
@@ -468,6 +468,23 @@ async function collectDiff(root, opts) {
   }
   return { description: `${base} (merge-base ${mergeBase.slice(0, 8)}) + uncommitted + untracked`, files };
 }
+async function collectPrDiff(root, pr) {
+  const view = await run("gh", ["pr", "view", String(pr), "--json", "number,title,author,url,state,baseRefName"], { cwd: root });
+  if (view.code !== 0) {
+    if (/no pull requests? found|Could not resolve/i.test(view.stderr)) {
+      throw new GhostError("pr-not-found", `Pull request #${pr} was not found in this repository.`, "Check the number with `gh pr list`.");
+    }
+    if (/auth|login/i.test(view.stderr)) throw new GhostError("gh-auth", "GitHub CLI is not logged in.", "Run `gh auth login`.");
+    throw new GhostError("gh-failed", `gh pr view failed: ${view.stderr.trim()}`);
+  }
+  const meta = JSON.parse(view.stdout);
+  const diff = await run("gh", ["pr", "diff", String(pr), "--color", "never"], { cwd: root });
+  if (diff.code !== 0) throw new GhostError("gh-failed", `gh pr diff failed: ${diff.stderr.trim()}`, "Very large PRs can exceed GitHub's diff limit; review locally with --base instead.");
+  return {
+    description: `PR #${meta.number} "${meta.title}" by @${meta.author?.login ?? "unknown"} (${meta.state.toLowerCase()}, into ${meta.baseRefName}) ${meta.url}`,
+    files: parseUnifiedDiff(diff.stdout)
+  };
+}
 function rulesForFile(path, rules) {
   return rules.filter((r) => r.status === "active" && matchAny(path, r.globs)).sort((a, b) => b.weight - a.weight);
 }
@@ -551,6 +568,11 @@ function personaSection(login, rulesFile, comments) {
   for (const c of mine) out.push(`> ${c.body.replace(/\s+/g, " ").slice(0, 280)}`);
   return out;
 }
+
+// src/doctor.ts
+import { existsSync as existsSync2, readFileSync as readFileSync3 } from "node:fs";
+import { dirname as dirname2, join as join3 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // src/github.ts
 var log = (msg) => process.stderr.write(`ghost: ${msg}
@@ -647,11 +669,14 @@ query($owner: String!, $name: String!, $first: Int!, $after: String) {
         number title url mergedAt updatedAt
         author { login __typename }
         reviews(first: 50) {
+          pageInfo { hasNextPage }
           nodes { databaseId body state submittedAt url author { login __typename } }
         }
         reviewThreads(first: 60) {
+          pageInfo { hasNextPage }
           nodes {
             comments(first: 20) {
+              pageInfo { hasNextPage }
               nodes {
                 databaseId body createdAt url path diffHunk
                 author { login __typename }
@@ -704,6 +729,74 @@ function toComments(pr) {
   }
   return out;
 }
+function isTruncated(pr) {
+  return Boolean(
+    pr.reviews.pageInfo?.hasNextPage || pr.reviewThreads.pageInfo?.hasNextPage || pr.reviewThreads.nodes.some((t) => t.comments.pageInfo?.hasNextPage)
+  );
+}
+var FULL_REVIEWS_QUERY = `
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { databaseId body state submittedAt url author { login __typename } }
+      }
+    }
+  }
+}`;
+var FULL_THREADS_QUERY = `
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 50, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          comments(first: 100) {
+            nodes {
+              databaseId body createdAt url path diffHunk
+              author { login __typename }
+              replyTo { databaseId }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+async function withRetry(fn) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!(e instanceof RetryableError) || attempt > 5) throw e;
+      const wait = e.rateLimited ? await secondsUntilGraphqlReset() ?? 60 * attempt : 2 ** attempt;
+      if (wait > MAX_WAIT_S) throw new GhostError("rate-limit", "GitHub rate limit exhausted.", "Retry in an hour; progress is kept.");
+      log(`retrying in ${wait}s...`);
+      await sleep(wait * 1e3);
+    }
+  }
+}
+async function completePr(repo, pr) {
+  const [owner, name] = repo.split("/");
+  const reviews = [];
+  let after = null;
+  do {
+    const page = await withRetry(() => graphqlOnce(FULL_REVIEWS_QUERY, { owner, name, number: pr.number, after }));
+    const conn = page.data.repository.pullRequest.reviews;
+    reviews.push(...conn.nodes);
+    after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor ?? null : null;
+  } while (after);
+  const threads = [];
+  after = null;
+  do {
+    const page = await withRetry(() => graphqlOnce(FULL_THREADS_QUERY, { owner, name, number: pr.number, after }));
+    const conn = page.data.repository.pullRequest.reviewThreads;
+    threads.push(...conn.nodes);
+    after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor ?? null : null;
+  } while (after);
+  return { ...pr, reviews: { nodes: reviews }, reviewThreads: { nodes: threads } };
+}
 async function fetchMergedPrComments(opts) {
   const [owner, name] = opts.repo.split("/");
   const prs = [];
@@ -750,7 +843,12 @@ async function fetchMergedPrComments(opts) {
         break;
       }
       if (opts.skip.has(node.number)) continue;
-      prs.push({ number: node.number, mergedAt: node.mergedAt, comments: toComments(node) });
+      let full = node;
+      if (isTruncated(node)) {
+        log(`PR #${node.number} has a long review history, fetching all of it...`);
+        full = await completePr(opts.repo, node);
+      }
+      prs.push({ number: node.number, mergedAt: node.mergedAt, comments: toComments(full) });
       if (prs.length >= opts.max) break;
     }
     log(`fetched ${prs.length}/${opts.max} PRs (rate limit remaining: ${page.data.rateLimit.remaining})`);
@@ -771,10 +869,149 @@ async function fetchMergedPrComments(opts) {
   return { prs, truncated: false, scanned };
 }
 
+// src/doctor.ts
+var ICON = { ok: "\u2705", warn: "\u26A0\uFE0F", fail: "\u274C" };
+function renderDoctor(checks) {
+  const fails = checks.filter((c) => c.status === "fail").length;
+  const warns = checks.filter((c) => c.status === "warn").length;
+  const lines = [
+    "# ghost doctor",
+    "",
+    fails ? `**${fails} problem${fails === 1 ? "" : "s"}** must be fixed${warns ? `, ${warns} warning${warns === 1 ? "" : "s"}` : ""}.` : warns ? `Ready, with ${warns} warning${warns === 1 ? "" : "s"}.` : "**All good.** ghost-reviewer is fully operational.",
+    "",
+    "| | Check | Result |",
+    "|---|---|---|",
+    ...checks.map((c) => `| ${ICON[c.status]} | ${c.name} | ${c.detail.replace(/\|/g, "\\|")} |`)
+  ];
+  const fixes = checks.filter((c) => c.status !== "ok" && c.fix);
+  if (fixes.length) {
+    lines.push("", "## How to fix", "");
+    for (const c of fixes) lines.push(`- **${c.name}:** ${c.fix}`);
+  }
+  return lines.join("\n") + "\n";
+}
+async function tool(cmd, args, cwd) {
+  try {
+    const r = await run(cmd, args, { cwd });
+    return { ok: r.code === 0, out: r.stdout.trim(), err: r.stderr.trim() };
+  } catch (e) {
+    return { ok: false, out: "", err: e instanceof GhostError ? "not installed" : String(e) };
+  }
+}
+function hookScript() {
+  try {
+    const here = dirname2(fileURLToPath(import.meta.url));
+    const candidate = join3(here, "hook.mjs");
+    return existsSync2(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+async function timeHook(root, sample) {
+  const script = hookScript();
+  if (!script) return null;
+  const input = JSON.stringify({ session_id: `doctor-${Date.now()}`, cwd: root, tool_name: "Edit", tool_input: { file_path: join3(root, sample) } });
+  const times = [];
+  for (let i = 0; i < 3; i++) {
+    const t = process.hrtime.bigint();
+    const r = await run(process.execPath, [script], { cwd: root, input: input.replace("doctor-", `doctor-${i}-`) });
+    if (r.code !== 0) return null;
+    times.push(Number(process.hrtime.bigint() - t) / 1e6);
+  }
+  return Math.min(...times);
+}
+async function runDoctor(cwd) {
+  const checks = [];
+  const major = Number(process.versions.node.split(".")[0]);
+  checks.push(
+    major >= 18 ? { name: "Node.js", status: "ok", detail: `v${process.versions.node}` } : { name: "Node.js", status: "fail", detail: `v${process.versions.node}`, fix: "Install Node.js 18 or newer from https://nodejs.org." }
+  );
+  const git2 = await tool("git", ["--version"]);
+  checks.push(git2.ok ? { name: "git", status: "ok", detail: git2.out.replace(/^git version /, "") } : { name: "git", status: "fail", detail: "not found", fix: "Install git from https://git-scm.com." });
+  const gh = await tool("gh", ["--version"]);
+  checks.push(
+    gh.ok ? { name: "GitHub CLI", status: "ok", detail: gh.out.split("\n")[0].replace(/^gh version /, "") } : { name: "GitHub CLI", status: "fail", detail: "not found", fix: "Install gh from https://cli.github.com, then run `gh auth login`." }
+  );
+  if (gh.ok) {
+    const auth = await tool("gh", ["auth", "status"]);
+    const text = `${auth.out}
+${auth.err}`;
+    const account = text.match(/account (\S+)/)?.[1];
+    checks.push(
+      auth.ok ? { name: "GitHub login", status: "ok", detail: account ? `logged in as ${account}` : "logged in" } : { name: "GitHub login", status: "fail", detail: "not logged in", fix: "Run `gh auth login`." }
+    );
+    if (auth.ok) {
+      const rl = await tool("gh", ["api", "rate_limit", "--jq", '.resources.graphql | "\\(.remaining)/\\(.limit)"']);
+      const [remaining] = rl.out.split("/").map(Number);
+      checks.push(
+        !rl.ok ? { name: "GitHub API", status: "fail", detail: "unreachable", fix: "Check your network or proxy; `gh api rate_limit` must work." } : remaining < 200 ? { name: "GitHub API", status: "warn", detail: `GraphQL quota low: ${rl.out}`, fix: "Wait for the hourly reset before /ghost:learn." } : { name: "GitHub API", status: "ok", detail: `GraphQL quota ${rl.out}` }
+      );
+    }
+  }
+  const top = await tool("git", ["rev-parse", "--show-toplevel"], cwd);
+  if (!top.ok) {
+    checks.push({ name: "Repository", status: "fail", detail: "not inside a git repository", fix: "Open Claude Code in your project folder." });
+    return checks;
+  }
+  const root = top.out;
+  checks.push({ name: "Repository", status: "ok", detail: root });
+  if (gh.ok) {
+    try {
+      const repo = await detectRepo(root);
+      checks.push({ name: "GitHub remote", status: "ok", detail: repo.nameWithOwner });
+    } catch (e) {
+      checks.push({ name: "GitHub remote", status: "fail", detail: e instanceof Error ? e.message : String(e), fix: e instanceof GhostError ? e.hint : void 0 });
+    }
+  }
+  const p = paths(root);
+  if (existsSync2(p.config)) {
+    try {
+      JSON.parse(readFileSync3(p.config, "utf8"));
+      checks.push({ name: "config.json", status: "ok", detail: "valid" });
+    } catch (e) {
+      checks.push({ name: "config.json", status: "fail", detail: `invalid JSON: ${e.message}`, fix: `Fix or delete ${p.config}.` });
+    }
+  }
+  let rules = null;
+  if (!existsSync2(p.rulesJson)) {
+    checks.push({ name: "Team rules", status: "warn", detail: "no rules learned yet", fix: "Run `/ghost:learn`." });
+  } else {
+    try {
+      rules = JSON.parse(readFileSync3(p.rulesJson, "utf8"));
+      const active = rules.rules.filter((r) => r.status === "active").length;
+      const candidates = rules.rules.filter((r) => r.status === "candidate").length;
+      const ageDays = Math.floor((Date.now() - Date.parse(rules.generatedAt)) / 864e5);
+      const detail = `${active} active, ${candidates} candidates, learned ${ageDays} day${ageDays === 1 ? "" : "s"} ago from ${rules.source.prsScanned} PRs`;
+      if (active === 0) checks.push({ name: "Team rules", status: "warn", detail, fix: "No recurring rules yet: scan more history with `/ghost:learn --prs 500`." });
+      else if (ageDays > 60) checks.push({ name: "Team rules", status: "warn", detail, fix: "Rules are getting old: run `/ghost:learn` to add recent PRs." });
+      else checks.push({ name: "Team rules", status: "ok", detail });
+    } catch (e) {
+      checks.push({ name: "Team rules", status: "fail", detail: `rules.json is invalid: ${e.message}`, fix: "Restore it from git or re-run `/ghost:learn --full`." });
+    }
+  }
+  const pending = readJsonl(p.pending).length;
+  if (pending) {
+    checks.push({ name: "Learning queue", status: "warn", detail: `${pending} fetched comments not clustered yet`, fix: "A previous /ghost:learn was interrupted. Run `/ghost:learn` to finish it." });
+  } else if (existsSync2(p.state)) {
+    const state = JSON.parse(readFileSync3(p.state, "utf8"));
+    checks.push({ name: "Learning queue", status: "ok", detail: `empty; last fetch ${state.fetchedAt?.slice(0, 10) ?? "never"}` });
+  }
+  if (!existsSync2(join3(p.dir, ".gitignore")) && existsSync2(p.cache)) {
+    checks.push({ name: "Cache privacy", status: "warn", detail: ".claude/ghost/cache is not git-ignored", fix: 'Add "cache/" to .claude/ghost/.gitignore so raw comments are never committed.' });
+  }
+  if (rules && rules.rules.length) {
+    const sample = rules.rules.find((r) => r.status === "active")?.evidence.find((e) => e.path)?.path ?? "src/index.ts";
+    const ms = await timeHook(root, sample);
+    if (ms === null) checks.push({ name: "Edit hook", status: "warn", detail: "could not run dist/hook.mjs", fix: "Reinstall the plugin: `/plugin install ghost@ghost-reviewer`." });
+    else checks.push({ name: "Edit hook", status: ms < 200 ? "ok" : "warn", detail: `${Math.round(ms)} ms per edit (incl. Node startup)`, fix: ms < 200 ? void 0 : "Large rules.json? Mute rarely useful rules with `ghost mute <id>`." });
+  }
+  return checks;
+}
+
 // src/learn.ts
-import { existsSync as existsSync2, readdirSync, rmSync, mkdirSync as mkdirSync2 } from "node:fs";
+import { existsSync as existsSync3, readdirSync, rmSync, mkdirSync as mkdirSync2 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 
 // src/filter.ts
 var KNOWN_BOTS = /* @__PURE__ */ new Set([
@@ -865,7 +1102,7 @@ async function runFetch(args) {
   const p = paths(root);
   const cfg = loadConfig(p);
   const existingRules = loadRules(p);
-  if (!existsSync2(join3(p.dir, ".gitignore"))) writeText(join3(p.dir, ".gitignore"), "cache/\n");
+  if (!existsSync3(join4(p.dir, ".gitignore"))) writeText(join4(p.dir, ".gitignore"), "cache/\n");
   let state = loadState(p, repo.nameWithOwner);
   if (args.full || state.repo && state.repo !== repo.nameWithOwner) {
     if (state.repo !== repo.nameWithOwner) log(`cache belongs to ${state.repo}; starting fresh for ${repo.nameWithOwner}.`);
@@ -905,7 +1142,7 @@ async function runFetch(args) {
   state.fetchedAt = (/* @__PURE__ */ new Date()).toISOString();
   writeJson(p.state, state);
   const batches = writeBatches(p, pending, cfg.batchSize);
-  const clustersDir = join3(tmpdir(), "ghost-reviewer", repo.nameWithOwner.replace(/[^A-Za-z0-9_.-]/g, "_"), "clusters");
+  const clustersDir = join4(tmpdir(), "ghost-reviewer", repo.nameWithOwner.replace(/[^A-Za-z0-9_.-]/g, "_"), "clusters");
   rmSync(clustersDir, { recursive: true, force: true });
   mkdirSync2(clustersDir, { recursive: true });
   return {
@@ -954,7 +1191,7 @@ function writeBatches(p, pending, size) {
   const batches = buildBatches(pending, Math.max(10, size));
   const files = [];
   batches.forEach((batch, i) => {
-    const file = join3(p.batches, `${String(i + 1).padStart(3, "0")}.md`);
+    const file = join4(p.batches, `${String(i + 1).padStart(3, "0")}.md`);
     const header = `# ghost-reviewer batch ${i + 1}/${batches.length} (${batch.length} comments)
 # Format: [comment-id] PR#number @reviewer path, then the comment, then "|" lines of the code it was left on.
 
@@ -966,7 +1203,7 @@ function writeBatches(p, pending, size) {
 }
 function listBatches(p) {
   try {
-    return readdirSync(p.batches).filter((f) => f.endsWith(".md")).sort().map((f) => join3(p.batches, f));
+    return readdirSync(p.batches).filter((f) => f.endsWith(".md")).sort().map((f) => join4(p.batches, f));
   } catch {
     return [];
   }
@@ -1391,8 +1628,10 @@ Commands:
         Download review comments of merged PRs, filter noise, write batches for clustering.
   merge <clusters.json> [--batch <batch.md>]
         Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
-  diff [--base <branch> | --staged] [--as <reviewer>]
-        Print the current diff plus the learned rules whose globs match the changed files.
+  diff [--base <branch> | --staged | --pr <number>] [--as <reviewer>]
+        Print the diff (local changes, or a GitHub PR) plus the learned rules that apply to it.
+  doctor
+        Check Node, git, gh login, GitHub remote and quota, rules, and edit-hook speed.
   stats [--top N] [--out file.md]
         Shareable markdown overview: top themes, who asks for what, trends, hotspots.
   rules [--index]
@@ -1417,7 +1656,7 @@ var commands = {
     const cfg = loadConfig(p);
     let raw;
     try {
-      raw = JSON.parse(readFileSync3(file, "utf8"));
+      raw = JSON.parse(readFileSync4(file, "utf8"));
     } catch (e) {
       throw new GhostError("bad-clusters", `Cannot read ${file}: ${e.message}`, "Write valid JSON and retry.");
     }
@@ -1430,10 +1669,10 @@ var commands = {
     next.source = { prsScanned: state.processedPrs.length, commentsKept: comments.size, lastMergedAt: state.lastMergedAt };
     saveRules(p, next);
     const batch = strFlag(args.flags, "batch");
-    const consumed = new Set(batch && existsSync3(batch) ? batchCommentIds(readFileSync3(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds));
+    const consumed = new Set(batch && existsSync4(batch) ? batchCommentIds(readFileSync4(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds));
     const pending = readJsonl(p.pending).filter((c) => !consumed.has(c.id));
     writeJsonl(p.pending, pending);
-    if (batch && existsSync3(batch)) rmSync2(batch);
+    if (batch && existsSync4(batch)) rmSync2(batch);
     process.stdout.write(
       JSON.stringify(
         {
@@ -1452,7 +1691,8 @@ var commands = {
     const p = paths(root);
     const rulesFile = requireRules(p);
     const cfg = loadConfig(p);
-    const collected = await collectDiff(root, { staged: args.flags.staged === true, base: strFlag(args.flags, "base") ?? cfg.baseBranch });
+    const pr = intFlag(args.flags, "pr");
+    const collected = pr ? await collectPrDiff(root, pr) : await collectDiff(root, { staged: args.flags.staged === true, base: strFlag(args.flags, "base") ?? cfg.baseBranch });
     const persona = strFlag(args.flags, "as")?.replace(/^@/, "");
     process.stdout.write(
       buildReviewContext(collected.files, rulesFile, {
@@ -1462,10 +1702,15 @@ var commands = {
       }) + "\n"
     );
   },
+  async doctor() {
+    const checks = await runDoctor(process.cwd());
+    process.stdout.write(renderDoctor(checks));
+    if (checks.some((c) => c.status === "fail")) process.exitCode = 1;
+  },
   async stats(args) {
     const p = await repoPaths();
     const rulesFile = requireRules(p);
-    const state = existsSync3(p.state) ? loadState(p, rulesFile.repo) : null;
+    const state = existsSync4(p.state) ? loadState(p, rulesFile.repo) : null;
     const md = renderStats({ rules: rulesFile, comments: loadComments(p), state, top: intFlag(args.flags, "top") });
     const out = strFlag(args.flags, "out") ?? p.statsMd;
     writeText(out, md);

@@ -1,13 +1,13 @@
 ---
 name: review
-description: Check the current changes (diff against the base branch, or staged changes) against the team's learned review rules from .claude/ghost/rules.json, before pushing. Use when the user asks for a ghost review, a pre-push review against team conventions, or "what would our reviewers say".
-argument-hint: "[--staged] [--base <branch>] [--as <reviewer-login>]"
+description: Check the current changes (diff against the base branch, staged changes, or a GitHub pull request by number) against the team's learned review rules from .claude/ghost/rules.json, before pushing. Use when the user asks for a ghost review, a pre-push review against team conventions, or "what would our reviewers say".
+argument-hint: "[--staged] [--base <branch>] [--pr <number>] [--as <reviewer-login>]"
 allowed-tools: Bash(node *) Read Grep Glob
 ---
 
 # /ghost:review
 
-You are reviewing the user's pending changes the way their own team reviews PRs, using rules learned from
+You are reviewing the user's pending changes (or, with `--pr N`, someone's pull request) the way their own team reviews PRs, using rules learned from
 the team's real review history. Each rule is backed by evidence (how often, by whom, in which PRs).
 
 ## 1. Get the review context
@@ -27,6 +27,7 @@ new-file line numbers in the left column (`+` added, ` ` context, `-` removed).
 
 For each file, check only the **added or modified lines** (`+`) against **the rules listed for that file**.
 If you need more context (e.g. whether input is validated earlier in the function), Read the file.
+For `--pr` reviews the files may not be checked out locally: rely on the diff, and say so when context is missing.
 
 Report a finding only when the change clearly violates a rule. A false positive costs more trust than a
 missed nit. Do not report general code quality issues that no rule covers: this is the team-rules pass.
@@ -56,3 +57,5 @@ fix identical, and never invent opinions the rules and quotes don't support.
 ## 4. Offer to fix
 
 End by asking whether to apply the fixes. Do not edit files unless the user says yes.
+For `--pr` reviews, instead offer the findings as ready-to-paste PR review comments (one per finding, with the
+`file:line`). Never post to GitHub yourself unless the user explicitly asks.

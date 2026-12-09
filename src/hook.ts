@@ -5,7 +5,7 @@
  * Hard requirements: fast (pure fs + regex, no network, no child processes) and never blocks an edit:
  * any problem results in a silent exit 0.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { matchAny, normalizePath } from "./glob.ts";
@@ -89,6 +89,20 @@ function alreadyInjected(sessionId: string | undefined, key: string, stateDir: s
   }
 }
 
+const WEEK_MS = 7 * 86_400_000;
+
+export function pruneOldSessions(stateDir: string, now = Date.now()): void {
+  try {
+    for (const name of readdirSync(stateDir)) {
+      if (!name.endsWith(".json")) continue;
+      const f = join(stateDir, name);
+      if (now - statSync(f).mtimeMs > WEEK_MS) unlinkSync(f);
+    }
+  } catch {
+    // missing dir or races with another session: ignore
+  }
+}
+
 function markInjected(sessionId: string | undefined, key: string, stateDir: string): void {
   if (!sessionId) return;
   const file = seenFile(sessionId, stateDir);
@@ -96,7 +110,8 @@ function markInjected(sessionId: string | undefined, key: string, stateDir: stri
   try {
     seen = JSON.parse(readFileSync(file, "utf8")) as Record<string, true>;
   } catch {
-    // first write for this session
+    // First write for this session: a cheap moment to drop state of sessions older than a week.
+    pruneOldSessions(stateDir);
   }
   seen[key] = true;
   mkdirSync(stateDir, { recursive: true });

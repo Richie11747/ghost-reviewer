@@ -149,6 +149,25 @@ export async function collectDiff(root: string, opts: { staged?: boolean; base?:
   return { description: `${base} (merge-base ${mergeBase.slice(0, 8)}) + uncommitted + untracked`, files };
 }
 
+/** Downloads the diff of a GitHub pull request (open or merged) with `gh pr diff`. */
+export async function collectPrDiff(root: string, pr: number): Promise<CollectedDiff> {
+  const view = await run("gh", ["pr", "view", String(pr), "--json", "number,title,author,url,state,baseRefName"], { cwd: root });
+  if (view.code !== 0) {
+    if (/no pull requests? found|Could not resolve/i.test(view.stderr)) {
+      throw new GhostError("pr-not-found", `Pull request #${pr} was not found in this repository.`, "Check the number with `gh pr list`.");
+    }
+    if (/auth|login/i.test(view.stderr)) throw new GhostError("gh-auth", "GitHub CLI is not logged in.", "Run `gh auth login`.");
+    throw new GhostError("gh-failed", `gh pr view failed: ${view.stderr.trim()}`);
+  }
+  const meta = JSON.parse(view.stdout) as { number: number; title: string; author: { login: string } | null; url: string; state: string; baseRefName: string };
+  const diff = await run("gh", ["pr", "diff", String(pr), "--color", "never"], { cwd: root });
+  if (diff.code !== 0) throw new GhostError("gh-failed", `gh pr diff failed: ${diff.stderr.trim()}`, "Very large PRs can exceed GitHub's diff limit; review locally with --base instead.");
+  return {
+    description: `PR #${meta.number} "${meta.title}" by @${meta.author?.login ?? "unknown"} (${meta.state.toLowerCase()}, into ${meta.baseRefName}) ${meta.url}`,
+    files: parseUnifiedDiff(diff.stdout),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Review context for Claude
 // ---------------------------------------------------------------------------

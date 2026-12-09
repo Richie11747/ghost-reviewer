@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { loadConfig } from "./config.ts";
-import { buildReviewContext, collectDiff } from "./diff.ts";
+import { buildReviewContext, collectDiff, collectPrDiff } from "./diff.ts";
+import { renderDoctor, runDoctor } from "./doctor.ts";
 import { formatError, GhostError } from "./errors.ts";
 import { gitRoot } from "./github.ts";
 import { listBatches, runFetch } from "./learn.ts";
@@ -79,8 +80,10 @@ Commands:
         Download review comments of merged PRs, filter noise, write batches for clustering.
   merge <clusters.json> [--batch <batch.md>]
         Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
-  diff [--base <branch> | --staged] [--as <reviewer>]
-        Print the current diff plus the learned rules whose globs match the changed files.
+  diff [--base <branch> | --staged | --pr <number>] [--as <reviewer>]
+        Print the diff (local changes, or a GitHub PR) plus the learned rules that apply to it.
+  doctor
+        Check Node, git, gh login, GitHub remote and quota, rules, and edit-hook speed.
   stats [--top N] [--out file.md]
         Shareable markdown overview: top themes, who asks for what, trends, hotspots.
   rules [--index]
@@ -149,7 +152,10 @@ const commands: Record<string, Handler> = {
     const p = paths(root);
     const rulesFile = requireRules(p);
     const cfg = loadConfig(p);
-    const collected = await collectDiff(root, { staged: args.flags.staged === true, base: strFlag(args.flags, "base") ?? cfg.baseBranch });
+    const pr = intFlag(args.flags, "pr");
+    const collected = pr
+      ? await collectPrDiff(root, pr)
+      : await collectDiff(root, { staged: args.flags.staged === true, base: strFlag(args.flags, "base") ?? cfg.baseBranch });
     const persona = strFlag(args.flags, "as")?.replace(/^@/, "");
     process.stdout.write(
       buildReviewContext(collected.files, rulesFile, {
@@ -158,6 +164,12 @@ const commands: Record<string, Handler> = {
         comments: persona ? loadComments(p) : undefined,
       }) + "\n",
     );
+  },
+
+  async doctor() {
+    const checks = await runDoctor(process.cwd());
+    process.stdout.write(renderDoctor(checks));
+    if (checks.some((c) => c.status === "fail")) process.exitCode = 1;
   },
 
   async stats(args) {

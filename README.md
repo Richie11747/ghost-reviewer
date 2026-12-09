@@ -29,6 +29,8 @@ evidence-backed rules (*"raised 14× by @martin and @eva in 11 PRs"*), and puts 
 | 🧠 **`/ghost:learn`** | Mines review comments from the last N merged PRs, filters the noise, and has Claude group them into ranked rules → `.claude/ghost/rules.md` + `rules.json` |
 | 🔍 **`/ghost:review`** | Checks your diff (vs. base branch, or staged) against the rules for the files you touched: `file:line`, rule, why, fix. Optionally *in the voice of* a specific reviewer |
 | ✍️ **Edit hook** | When Claude is about to edit a file, the ≤5 most important rules for that path are slipped into its context. No network, ~90 ms |
+| 👀 **`/ghost:review --pr 123`** | Same check on a teammate's open pull request, downloaded with `gh`: review it against the team's rules before you approve |
+| 🩺 **`/ghost:doctor`** | One command that checks Node, git, `gh` login, GitHub remote and API quota, learned rules, interrupted runs and hook speed, and tells you how to fix anything red |
 | 📊 **`/ghost:stats`** | A shareable "what our reviewers keep saying" report: top themes, who cares about what, trends, hotspots |
 
 ## Try it in 60 seconds
@@ -56,6 +58,8 @@ You need [Claude Code](https://claude.com/claude-code), [`gh`](https://cli.githu
 /ghost:stats                 # the team overview, ready to paste into Slack
 /ghost:review                # before you push
 /ghost:review --as martin    # ...and hear it the way Martin would say it
+/ghost:review --pr 482       # review a teammate's PR against the team rules
+/ghost:doctor                # something off? one command checks everything
 ```
 
 Commit `.claude/ghost/rules.json` and `rules.md`: now everyone on the team (and every Claude session) gets the
@@ -249,7 +253,7 @@ Optional `.claude/ghost/config.json`:
 | `batchSize` | `120` | Comments per clustering batch |
 
 Command flags: `/ghost:learn [--prs N] [--full] [--repo owner/name]` ·
-`/ghost:review [--staged] [--base <branch>] [--as <login>]` · `/ghost:stats [--top N] [--out file.md]`.
+`/ghost:review [--staged] [--base <branch>] [--pr <number>] [--as <login>]` · `/ghost:doctor` · `/ghost:stats [--top N] [--out file.md]`.
 
 ## Privacy
 
@@ -267,7 +271,7 @@ Command flags: `/ghost:learn [--prs N] [--full] [--repo owner/name]` ·
 Yes, if your `gh` login can read them. For SSO orgs, authorize the token (`gh auth refresh`).
 
 **How long does `/ghost:learn` take?**
-Fetching 200 PRs takes ~20–60 s (GraphQL, 10 PRs per request). Clustering depends on how much your team
+Fetching 200 PRs takes ~30 s (GraphQL, 10 PRs per request; PRs with very long review threads are fetched in full, page by page). Clustering depends on how much your team
 comments: a few hundred comments is a few minutes of Claude time. Later runs only process new PRs.
 
 **Will it burn through my GitHub rate limit?**
@@ -285,6 +289,9 @@ rules relevant to the file being edited.
 **Doesn't the hook flood Claude's context?**
 No. At most 5 rules (configurable), only the ones whose globs match the file, max ~2,000 characters, and
 only once per file per session.
+
+**Something doesn't work.**
+Run `/ghost:doctor`. It checks every dependency and prints the exact fix.
 
 **GitHub Enterprise? GitLab?**
 GitHub.com today. GHES should be a small change (PRs welcome); GitLab would need a new fetcher.

@@ -116,11 +116,14 @@ query($owner: String!, $name: String!, $first: Int!, $after: String) {
         number title url mergedAt updatedAt
         author { login __typename }
         reviews(first: 50) {
+          pageInfo { hasNextPage }
           nodes { databaseId body state submittedAt url author { login __typename } }
         }
         reviewThreads(first: 60) {
+          pageInfo { hasNextPage }
           nodes {
             comments(first: 20) {
+              pageInfo { hasNextPage }
               nodes {
                 databaseId body createdAt url path diffHunk
                 author { login __typename }
@@ -139,6 +142,11 @@ interface Actor {
   __typename: string;
 }
 
+interface PageFlag {
+  hasNextPage: boolean;
+  endCursor?: string | null;
+}
+
 export interface PrNode {
   number: number;
   title: string;
@@ -146,10 +154,12 @@ export interface PrNode {
   mergedAt: string;
   updatedAt: string;
   author: Actor | null;
-  reviews: { nodes: Array<{ databaseId: number; body: string; state: string; submittedAt: string | null; url: string; author: Actor | null }> };
+  reviews: { pageInfo?: PageFlag; nodes: Array<{ databaseId: number; body: string; state: string; submittedAt: string | null; url: string; author: Actor | null }> };
   reviewThreads: {
+    pageInfo?: PageFlag;
     nodes: Array<{
       comments: {
+        pageInfo?: PageFlag;
         nodes: Array<{
           databaseId: number;
           body: string;
@@ -238,6 +248,93 @@ export function toComments(pr: PrNode): ReviewComment[] {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Completing big PRs: the page query caps reviews/threads/comments to stay fast;
+// PRs that hit a cap are re-fetched fully, page by page.
+// ---------------------------------------------------------------------------
+
+export function isTruncated(pr: PrNode): boolean {
+  return Boolean(
+    pr.reviews.pageInfo?.hasNextPage || pr.reviewThreads.pageInfo?.hasNextPage || pr.reviewThreads.nodes.some((t) => t.comments.pageInfo?.hasNextPage),
+  );
+}
+
+const FULL_REVIEWS_QUERY = `
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { databaseId body state submittedAt url author { login __typename } }
+      }
+    }
+  }
+}`;
+
+const FULL_THREADS_QUERY = `
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 50, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          comments(first: 100) {
+            nodes {
+              databaseId body createdAt url path diffHunk
+              author { login __typename }
+              replyTo { databaseId }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+interface FullReviewsPage {
+  data: { repository: { pullRequest: { reviews: PrNode["reviews"] & { pageInfo: PageFlag } } } };
+}
+interface FullThreadsPage {
+  data: { repository: { pullRequest: { reviewThreads: PrNode["reviewThreads"] & { pageInfo: PageFlag } } } };
+}
+
+async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!(e instanceof RetryableError) || attempt > 5) throw e;
+      const wait = e.rateLimited ? ((await secondsUntilGraphqlReset()) ?? 60 * attempt) : 2 ** attempt;
+      if (wait > MAX_WAIT_S) throw new GhostError("rate-limit", "GitHub rate limit exhausted.", "Retry in an hour; progress is kept.");
+      log(`retrying in ${wait}s...`);
+      await sleep(wait * 1000);
+    }
+  }
+}
+
+export async function completePr(repo: string, pr: PrNode): Promise<PrNode> {
+  const [owner, name] = repo.split("/");
+  const reviews: PrNode["reviews"]["nodes"] = [];
+  let after: string | null = null;
+  do {
+    const page: FullReviewsPage = await withRetry(() => graphqlOnce<FullReviewsPage>(FULL_REVIEWS_QUERY, { owner, name, number: pr.number, after }));
+    const conn: FullReviewsPage["data"]["repository"]["pullRequest"]["reviews"] = page.data.repository.pullRequest.reviews;
+    reviews.push(...conn.nodes);
+    after = conn.pageInfo.hasNextPage ? (conn.pageInfo.endCursor ?? null) : null;
+  } while (after);
+
+  const threads: PrNode["reviewThreads"]["nodes"] = [];
+  after = null;
+  do {
+    const page: FullThreadsPage = await withRetry(() => graphqlOnce<FullThreadsPage>(FULL_THREADS_QUERY, { owner, name, number: pr.number, after }));
+    const conn: FullThreadsPage["data"]["repository"]["pullRequest"]["reviewThreads"] = page.data.repository.pullRequest.reviewThreads;
+    threads.push(...conn.nodes);
+    after = conn.pageInfo.hasNextPage ? (conn.pageInfo.endCursor ?? null) : null;
+  } while (after);
+
+  return { ...pr, reviews: { nodes: reviews }, reviewThreads: { nodes: threads } };
+}
+
 export async function fetchMergedPrComments(opts: FetchOptions): Promise<FetchResult> {
   const [owner, name] = opts.repo.split("/");
   const prs: FetchedPr[] = [];
@@ -287,7 +384,12 @@ export async function fetchMergedPrComments(opts: FetchOptions): Promise<FetchRe
         break;
       }
       if (opts.skip.has(node.number)) continue;
-      prs.push({ number: node.number, mergedAt: node.mergedAt, comments: toComments(node) });
+      let full = node;
+      if (isTruncated(node)) {
+        log(`PR #${node.number} has a long review history, fetching all of it...`);
+        full = await completePr(opts.repo, node);
+      }
+      prs.push({ number: node.number, mergedAt: node.mergedAt, comments: toComments(full) });
       if (prs.length >= opts.max) break;
     }
     log(`fetched ${prs.length}/${opts.max} PRs (rate limit remaining: ${page.data.rateLimit.remaining})`);
