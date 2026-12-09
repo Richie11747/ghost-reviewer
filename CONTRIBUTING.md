@@ -40,7 +40,7 @@ Then run `/ghost:learn` inside any repository that has GitHub PR history.
 ## Ground rules
 
 - **No runtime dependencies.** Everything is bundled by esbuild into `dist/`.
-- **Rebuild `dist/` in the same PR** as source changes (`npm run build`). CI checks it is up to date.
+- **Rebuild `dist/` in the same PR** as source changes (`npm run build`). Reviewers check that it is up to date.
 - **Deterministic code does the bookkeeping; Claude does the judgement.** Every number in `rules.json`
   is recomputed from evidence and never taken from model output.
 - **The hook must never block an edit.** Any error is a silent no-op.
