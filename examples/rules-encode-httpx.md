@@ -1,6 +1,6 @@
 # Team review rules: encode/httpx
 
-> Learned by [ghost-reviewer](https://github.com/OWNER/ghost-reviewer) from 200 merged PRs and 284 human review comments. Generated 2026-12-09. Edit `rules.json` (or set `"status": "muted"`) to adjust; re-run `/ghost:learn` to update.
+> Learned by [ghost-reviewer](https://github.com/Richie11747/ghost-reviewer) from 200 merged PRs and 284 human review comments. Generated 2026-12-09. Edit `rules.json` (or set `"status": "muted"`) to adjust; re-run `/ghost:learn` to update.
 
 **9 active rules**, ranked by weight (recent comments from more reviewers count more).
 

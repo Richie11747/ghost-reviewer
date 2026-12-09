@@ -49,7 +49,7 @@ export function renderRulesMd(file: RulesFile): string {
   const out = [
     `# Team review rules: ${file.repo}`,
     "",
-    `> Learned by [ghost-reviewer](https://github.com/OWNER/ghost-reviewer) from ${file.source.prsScanned} merged PRs and ${file.source.commentsKept} human review comments. ` +
+    `> Learned by [ghost-reviewer](https://github.com/Richie11747/ghost-reviewer) from ${file.source.prsScanned} merged PRs and ${file.source.commentsKept} human review comments. ` +
       `Generated ${file.generatedAt.slice(0, 10)}. Edit \`rules.json\` (or set \`"status": "muted"\`) to adjust; re-run \`/ghost:learn\` to update.`,
     "",
     `**${active.length} active rule${active.length === 1 ? "" : "s"}**, ranked by weight (recent comments from more reviewers count more).`,

@@ -6,7 +6,7 @@ skills and one hook. Contributions that keep it fast, dependency-free and trustw
 ## Setup
 
 ```bash
-git clone https://github.com/OWNER/ghost-reviewer
+git clone https://github.com/Richie11747/ghost-reviewer
 cd ghost-reviewer
 npm install          # dev dependencies only: typescript, esbuild, @types/node
 npm run check        # typecheck + tests + build

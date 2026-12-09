@@ -16,5 +16,5 @@ export function formatError(err: unknown): string {
     return `ghost: ${err.message}${err.hint ? `\n  hint: ${err.hint}` : ""}`;
   }
   const msg = err instanceof Error ? (err.stack ?? err.message) : String(err);
-  return `ghost: unexpected error: ${msg}\n  Please report this at https://github.com/OWNER/ghost-reviewer/issues`;
+  return `ghost: unexpected error: ${msg}\n  Please report this at https://github.com/Richie11747/ghost-reviewer/issues`;
 }
