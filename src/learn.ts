@@ -1,4 +1,4 @@
-import { readdirSync, rmSync, mkdirSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "./config.ts";
 import { GhostError } from "./errors.ts";
@@ -46,6 +46,8 @@ export async function runFetch(args: FetchArgs): Promise<FetchSummary> {
   const p = paths(root);
   const cfg = loadConfig(p);
   const existingRules = loadRules(p);
+  // Raw comments stay local: rules.json/rules.md are meant to be committed, the cache is not.
+  if (!existsSync(join(p.dir, ".gitignore"))) writeText(join(p.dir, ".gitignore"), "cache/\n");
 
   let state = loadState(p, repo.nameWithOwner);
   if (args.full || (state.repo && state.repo !== repo.nameWithOwner)) {

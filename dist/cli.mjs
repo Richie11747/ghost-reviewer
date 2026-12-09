@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { existsSync as existsSync2, readFileSync as readFileSync2, rmSync as rmSync2 } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync3, rmSync as rmSync2 } from "node:fs";
 
 // src/store.ts
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
@@ -134,6 +134,10 @@ function loadConfig(p) {
   return { ...DEFAULT_CONFIG, ...user };
 }
 
+// src/diff.ts
+import { readFileSync as readFileSync2, statSync } from "node:fs";
+import { join as join2 } from "node:path";
+
 // src/exec.ts
 import { spawn } from "node:child_process";
 function run(cmd, args, opts = {}) {
@@ -175,6 +179,379 @@ function missingTool(cmd) {
   return new GhostError("tool-missing", `Required tool "${cmd}" was not found on PATH.`);
 }
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// src/glob.ts
+var cache = /* @__PURE__ */ new Map();
+function normalizePath(p) {
+  let out = p.replace(/\\/g, "/");
+  while (out.startsWith("./")) out = out.slice(2);
+  return out.replace(/^\/+/, "");
+}
+function globToRegExp(glob) {
+  const cached = cache.get(glob);
+  if (cached) return cached;
+  let g = normalizePath(glob.trim());
+  if (g === "" || g === "**") g = "**";
+  else if (!g.includes("/")) g = `**/${g}`;
+  else if (g.endsWith("/")) g = `${g}**`;
+  const re = new RegExp(`^${translate(g)}$`);
+  cache.set(glob, re);
+  return re;
+}
+function translate(g) {
+  let out = "";
+  let i = 0;
+  while (i < g.length) {
+    const c = g[i];
+    if (c === "*") {
+      if (g[i + 1] === "*") {
+        const prevSlash = i === 0 || g[i - 1] === "/";
+        const nextSlash = g[i + 2] === "/";
+        if (prevSlash && nextSlash) {
+          out += "(?:.*/)?";
+          i += 3;
+          continue;
+        }
+        out += ".*";
+        i += 2;
+        continue;
+      }
+      out += "[^/]*";
+      i++;
+      continue;
+    }
+    if (c === "?") {
+      out += "[^/]";
+      i++;
+      continue;
+    }
+    if (c === "[") {
+      const close = g.indexOf("]", i + 1);
+      if (close > i + 1) {
+        let body = g.slice(i + 1, close);
+        if (body.startsWith("!")) body = "^" + body.slice(1);
+        out += `[${body.replace(/\\/g, "\\\\")}]`;
+        i = close + 1;
+        continue;
+      }
+    }
+    if (c === "{") {
+      const close = matchingBrace(g, i);
+      if (close > 0) {
+        const parts = splitTopLevel(g.slice(i + 1, close));
+        out += `(?:${parts.map(translate).join("|")})`;
+        i = close + 1;
+        continue;
+      }
+    }
+    out += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    i++;
+  }
+  return out;
+}
+function matchingBrace(s, open) {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    if (s[i] === "{") depth++;
+    else if (s[i] === "}" && --depth === 0) return i;
+  }
+  return -1;
+}
+function splitTopLevel(s) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "{") depth++;
+    else if (s[i] === "}") depth--;
+    else if (s[i] === "," && depth === 0) {
+      parts.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(s.slice(start));
+  return parts;
+}
+function matchAny(path, globs) {
+  const p = normalizePath(path);
+  return globs.some((g) => globToRegExp(g).test(p));
+}
+function extOf(path) {
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot + 1) : "";
+}
+function deriveGlobs(paths2) {
+  const clean = paths2.map(normalizePath).filter(Boolean);
+  if (clean.length === 0) return ["**"];
+  const groups = /* @__PURE__ */ new Map();
+  for (const p of clean) {
+    const key = p.split("/").slice(0, -1).slice(0, 2).join("/");
+    if (!groups.has(key)) groups.set(key, /* @__PURE__ */ new Set());
+    groups.get(key).add(extOf(p));
+  }
+  if (groups.size > 4) {
+    const exts = new Set(clean.map(extOf));
+    if (exts.has("") || exts.size > 3) return ["**"];
+    return [...exts].sort().map((e) => `**/*.${e}`);
+  }
+  const out = [];
+  for (const [dir, exts] of [...groups.entries()].sort()) {
+    const only = exts.size === 1 ? [...exts][0] : "";
+    const tail = only ? `**/*.${only}` : "**";
+    out.push(dir ? `${dir}/${tail}` : tail);
+  }
+  return out;
+}
+
+// src/render.ts
+function fence(code, lang = "") {
+  const ticks = code.includes("```") ? "````" : "```";
+  return `${ticks}${lang}
+${code}
+${ticks}`;
+}
+function langOf(globs) {
+  const m = globs.join(" ").match(/\*\.(\w+)/);
+  const ext = m?.[1] ?? "";
+  const map = { ts: "ts", tsx: "tsx", js: "js", jsx: "jsx", py: "python", go: "go", rs: "rust", rb: "ruby", java: "java", kt: "kotlin", cs: "csharp", php: "php", swift: "swift", md: "markdown" };
+  return map[ext] ?? "";
+}
+function reviewerList(rule, max = 3) {
+  const shown = rule.reviewers.slice(0, max).map((r) => `@${r.login} (${r.count})`);
+  const rest = rule.reviewers.length - shown.length;
+  return shown.join(", ") + (rest > 0 ? ` +${rest} more` : "");
+}
+function renderRule(rule, index) {
+  const lines = [
+    `### ${index}. ${rule.title}`,
+    "",
+    `\`${rule.id}\` \xB7 weight **${rule.weight}** \xB7 ${rule.occurrences} comments \xB7 ${reviewerList(rule)} \xB7 ${rule.firstSeen} \u2192 ${rule.lastSeen}`,
+    "",
+    `**Applies to:** ${rule.globs.map((g) => `\`${g}\``).join(", ")}`,
+    "",
+    rule.description
+  ];
+  if (rule.code?.bad || rule.code?.good) {
+    const lang = langOf(rule.globs);
+    if (rule.code.bad) lines.push("", "Avoid:", "", fence(rule.code.bad, lang));
+    if (rule.code.good) lines.push("", "Prefer:", "", fence(rule.code.good, lang));
+  }
+  if (rule.examples.length) {
+    lines.push("", "Evidence:");
+    for (const ex of rule.examples) lines.push(`- [PR #${ex.pr}](${ex.url}) @${ex.reviewer}: "${ex.quote.replace(/\n/g, " ")}"`);
+  }
+  return lines.join("\n");
+}
+function renderRulesMd(file) {
+  const active = file.rules.filter((r) => r.status === "active");
+  const candidates = file.rules.filter((r) => r.status === "candidate");
+  const muted = file.rules.filter((r) => r.status === "muted");
+  const out = [
+    `# Team review rules: ${file.repo}`,
+    "",
+    `> Learned by [ghost-reviewer](https://github.com/OWNER/ghost-reviewer) from ${file.source.prsScanned} merged PRs and ${file.source.commentsKept} human review comments. Generated ${file.generatedAt.slice(0, 10)}. Edit \`rules.json\` (or set \`"status": "muted"\`) to adjust; re-run \`/ghost:learn\` to update.`,
+    "",
+    `**${active.length} active rule${active.length === 1 ? "" : "s"}**, ranked by weight (recent comments from more reviewers count more).`,
+    ""
+  ];
+  active.forEach((r, i) => out.push(renderRule(r, i + 1), ""));
+  if (candidates.length) {
+    out.push(`## Candidates (${candidates.length})`, "", "Themes seen in a single PR so far. They become active when reviewers raise them in another PR.", "");
+    for (const r of candidates) out.push(`- \`${r.id}\`: ${r.title} (${r.globs.join(", ")})`);
+    out.push("");
+  }
+  if (muted.length) {
+    out.push(`## Muted (${muted.length})`, "");
+    for (const r of muted) out.push(`- \`${r.id}\`: ${r.title}`);
+    out.push("");
+  }
+  return out.join("\n");
+}
+
+// src/diff.ts
+function parseUnifiedDiff(text) {
+  const files = [];
+  let cur = null;
+  let hunk = null;
+  let newLine = 0;
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    if (line.startsWith("diff --git ")) {
+      const m = line.match(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/);
+      cur = { path: m?.[2] ?? "", status: "modified", binary: false, hunks: [] };
+      files.push(cur);
+      hunk = null;
+      continue;
+    }
+    if (!cur) continue;
+    if (!hunk) {
+      if (line.startsWith("new file mode")) cur.status = "added";
+      else if (line.startsWith("deleted file mode")) cur.status = "deleted";
+      else if (line.startsWith("rename to ")) {
+        cur.status = "renamed";
+        cur.path = line.slice("rename to ".length);
+      } else if (line.startsWith("+++ ")) {
+        const p = line.slice(4);
+        if (p !== "/dev/null") cur.path = p.replace(/^"?b\//, "").replace(/"$/, "");
+      } else if (line.startsWith("Binary files ")) cur.binary = true;
+    }
+    const h = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (h) {
+      newLine = Number(h[1]);
+      hunk = { header: line, lines: [] };
+      cur.hunks.push(hunk);
+      continue;
+    }
+    if (!hunk) continue;
+    if (line.startsWith("+")) hunk.lines.push({ type: "+", text: line.slice(1), newLine: newLine++ });
+    else if (line.startsWith("-")) hunk.lines.push({ type: "-", text: line.slice(1) });
+    else if (line.startsWith(" ")) hunk.lines.push({ type: " ", text: line.slice(1), newLine: newLine++ });
+    else if (line === "") {
+    }
+  }
+  return files.filter((f) => f.path);
+}
+function untrackedAsDiff(path, content) {
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  return {
+    path: normalizePath(path),
+    status: "added",
+    binary: false,
+    hunks: [{ header: `@@ -0,0 +1,${lines.length} @@ (untracked)`, lines: lines.map((text, i) => ({ type: "+", text, newLine: i + 1 })) }]
+  };
+}
+var DIFF_FLAGS = ["-U3", "--no-color", "--no-ext-diff", "--find-renames"];
+async function git(root, args) {
+  const res = await run("git", args, { cwd: root });
+  return res.code === 0 ? res.stdout : null;
+}
+async function resolveBase(root, explicit) {
+  const candidates = [];
+  if (explicit) candidates.push(explicit);
+  else {
+    const originHead = (await git(root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]))?.trim();
+    if (originHead) candidates.push(originHead);
+    candidates.push("origin/main", "origin/master", "main", "master");
+  }
+  for (const c of candidates) {
+    if (await git(root, ["rev-parse", "--verify", "--quiet", `${c}^{commit}`]) !== null) return c;
+  }
+  throw new GhostError(
+    "no-base",
+    explicit ? `Base branch "${explicit}" does not exist.` : "Could not detect the base branch (tried origin/HEAD, main, master).",
+    'Pass --base <branch>, use --staged, or set "baseBranch" in .claude/ghost/config.json.'
+  );
+}
+async function collectDiff(root, opts) {
+  if (opts.staged) {
+    const out2 = await git(root, ["diff", "--cached", ...DIFF_FLAGS]);
+    if (out2 === null) throw new GhostError("git-diff", "git diff --cached failed.");
+    return { description: "staged changes", files: parseUnifiedDiff(out2) };
+  }
+  const base = await resolveBase(root, opts.base ?? null);
+  const mergeBase = (await git(root, ["merge-base", "HEAD", base]))?.trim();
+  if (!mergeBase) throw new GhostError("no-merge-base", `No common ancestor between HEAD and ${base}.`, "Pass --base <branch> or use --staged.");
+  const out = await git(root, ["diff", mergeBase, ...DIFF_FLAGS]);
+  if (out === null) throw new GhostError("git-diff", `git diff ${mergeBase} failed.`);
+  const files = parseUnifiedDiff(out);
+  const untracked = await git(root, ["ls-files", "--others", "--exclude-standard"]) ?? "";
+  for (const rel of untracked.split("\n").map((s) => s.trim()).filter(Boolean)) {
+    try {
+      const abs = join2(root, rel);
+      if (statSync(abs).size > 2e5) continue;
+      const content = readFileSync2(abs, "utf8");
+      if (content.includes("\0")) continue;
+      files.push(untrackedAsDiff(rel, content));
+    } catch {
+    }
+  }
+  return { description: `${base} (merge-base ${mergeBase.slice(0, 8)}) + uncommitted + untracked`, files };
+}
+function rulesForFile(path, rules) {
+  return rules.filter((r) => r.status === "active" && matchAny(path, r.globs)).sort((a, b) => b.weight - a.weight);
+}
+var MAX_LINES_PER_FILE = 300;
+var MAX_LINES_TOTAL = 2500;
+function renderHunks(f, budget) {
+  const out = [];
+  let used = 0;
+  for (const h of f.hunks) {
+    out.push(h.header.replace(/^(@@[^@]*@@).*$/, "$1"));
+    for (const l of h.lines) {
+      if (used >= MAX_LINES_PER_FILE || budget.left <= 0) {
+        out.push(`\u2026 (truncated; read the file for the rest)`);
+        return out.join("\n");
+      }
+      const num = l.newLine !== void 0 ? String(l.newLine).padStart(5) : "     ";
+      out.push(`${num} ${l.type}${l.text}`);
+      used++;
+      budget.left--;
+    }
+  }
+  return out.join("\n");
+}
+function buildReviewContext(files, rulesFile, opts) {
+  const reviewable = files.filter(
+    (f) => !f.path.startsWith(".claude/ghost/") && f.status !== "deleted" && !f.binary && f.hunks.some((h) => h.lines.some((l) => l.type === "+"))
+  );
+  if (!reviewable.length) return "NO_CHANGES: nothing to review (no added or modified lines).";
+  const perFile = reviewable.map((f) => ({ file: f, rules: rulesForFile(f.path, rulesFile.rules) }));
+  const inScope = /* @__PURE__ */ new Map();
+  for (const { rules } of perFile) for (const r of rules) if (!inScope.has(r.id)) inScope.set(r.id, { rule: r, label: `R${inScope.size + 1}` });
+  const out = [
+    "# ghost review context",
+    "",
+    `Diff: ${opts.description} \xB7 ${reviewable.length} changed files \xB7 ${perFile.filter((p) => p.rules.length).length} with matching rules \xB7 ${inScope.size} rules in scope`,
+    ""
+  ];
+  if (!inScope.size) {
+    out.push("NO_MATCHING_RULES: none of the learned rules apply to these files.", "", "Changed files:", ...reviewable.map((f) => `- ${f.path}`));
+    return out.join("\n");
+  }
+  out.push("## Rules in scope", "");
+  for (const { rule, label } of inScope.values()) {
+    out.push(`### ${label} \`${rule.id}\`: ${rule.title}`);
+    const prCount = new Set(rule.evidence.map((e) => e.pr)).size;
+    out.push(`${rule.occurrences} review comments in ${prCount} PR${prCount === 1 ? "" : "s"} by ${reviewerList(rule)} \xB7 applies to ${rule.globs.join(", ")}`);
+    out.push(rule.description);
+    if (rule.code?.bad) out.push(`Avoid:
+\`\`\`
+${rule.code.bad}
+\`\`\``);
+    if (rule.code?.good) out.push(`Prefer:
+\`\`\`
+${rule.code.good}
+\`\`\``);
+    for (const ex of rule.examples.slice(0, 2)) out.push(`> "${ex.quote}" (@${ex.reviewer}, PR #${ex.pr} ${ex.url})`);
+    out.push("");
+  }
+  if (opts.persona) out.push(...personaSection(opts.persona, rulesFile, opts.comments ?? []), "");
+  out.push("## Changes", "");
+  const budget = { left: MAX_LINES_TOTAL };
+  for (const { file, rules } of perFile) {
+    if (!rules.length) continue;
+    const labels = rules.map((r) => inScope.get(r.id).label).join(", ");
+    out.push(`### ${file.path} (${file.status}; rules: ${labels})`, "```diff", renderHunks(file, budget), "```", "");
+  }
+  const clean = perFile.filter((p) => !p.rules.length).map((p) => p.file.path);
+  if (clean.length) out.push("## Changed files with no applicable rules", "", ...clean.map((p) => `- ${p}`), "");
+  return out.join("\n");
+}
+function personaSection(login, rulesFile, comments) {
+  const mine = comments.filter((c) => c.author.toLowerCase() === login.toLowerCase() && c.body.trim().length > 30).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 8);
+  const theirRules = rulesFile.rules.filter((r) => r.status === "active" && r.reviewers.some((rv) => rv.login.toLowerCase() === login.toLowerCase()));
+  if (!mine.length && !theirRules.length) {
+    const known = /* @__PURE__ */ new Map();
+    for (const r of rulesFile.rules) for (const rv of r.reviewers) known.set(rv.login, (known.get(rv.login) ?? 0) + rv.count);
+    const top = [...known.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([l]) => l);
+    throw new GhostError("unknown-reviewer", `No review history for @${login}.`, `Known reviewers: ${top.join(", ") || "(none)"}`);
+  }
+  const out = [`## Reviewer voice: @${login}`, "", `Rules @${login} enforces most: ${theirRules.slice(0, 5).map((r) => r.id).join(", ") || "(none)"}`, "", "Recent comments (for tone only):"];
+  for (const c of mine) out.push(`> ${c.body.replace(/\s+/g, " ").slice(0, 280)}`);
+  return out;
+}
 
 // src/github.ts
 var log = (msg) => process.stderr.write(`ghost: ${msg}
@@ -396,132 +773,8 @@ async function fetchMergedPrComments(opts) {
 }
 
 // src/learn.ts
-import { readdirSync, rmSync, mkdirSync as mkdirSync2 } from "node:fs";
-import { join as join2 } from "node:path";
-
-// src/glob.ts
-var cache = /* @__PURE__ */ new Map();
-function normalizePath(p) {
-  let out = p.replace(/\\/g, "/");
-  while (out.startsWith("./")) out = out.slice(2);
-  return out.replace(/^\/+/, "");
-}
-function globToRegExp(glob) {
-  const cached = cache.get(glob);
-  if (cached) return cached;
-  let g = normalizePath(glob.trim());
-  if (g === "" || g === "**") g = "**";
-  else if (!g.includes("/")) g = `**/${g}`;
-  else if (g.endsWith("/")) g = `${g}**`;
-  const re = new RegExp(`^${translate(g)}$`);
-  cache.set(glob, re);
-  return re;
-}
-function translate(g) {
-  let out = "";
-  let i = 0;
-  while (i < g.length) {
-    const c = g[i];
-    if (c === "*") {
-      if (g[i + 1] === "*") {
-        const prevSlash = i === 0 || g[i - 1] === "/";
-        const nextSlash = g[i + 2] === "/";
-        if (prevSlash && nextSlash) {
-          out += "(?:.*/)?";
-          i += 3;
-          continue;
-        }
-        out += ".*";
-        i += 2;
-        continue;
-      }
-      out += "[^/]*";
-      i++;
-      continue;
-    }
-    if (c === "?") {
-      out += "[^/]";
-      i++;
-      continue;
-    }
-    if (c === "[") {
-      const close = g.indexOf("]", i + 1);
-      if (close > i + 1) {
-        let body = g.slice(i + 1, close);
-        if (body.startsWith("!")) body = "^" + body.slice(1);
-        out += `[${body.replace(/\\/g, "\\\\")}]`;
-        i = close + 1;
-        continue;
-      }
-    }
-    if (c === "{") {
-      const close = matchingBrace(g, i);
-      if (close > 0) {
-        const parts = splitTopLevel(g.slice(i + 1, close));
-        out += `(?:${parts.map(translate).join("|")})`;
-        i = close + 1;
-        continue;
-      }
-    }
-    out += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-    i++;
-  }
-  return out;
-}
-function matchingBrace(s, open) {
-  let depth = 0;
-  for (let i = open; i < s.length; i++) {
-    if (s[i] === "{") depth++;
-    else if (s[i] === "}" && --depth === 0) return i;
-  }
-  return -1;
-}
-function splitTopLevel(s) {
-  const parts = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === "{") depth++;
-    else if (s[i] === "}") depth--;
-    else if (s[i] === "," && depth === 0) {
-      parts.push(s.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(s.slice(start));
-  return parts;
-}
-function matchAny(path, globs) {
-  const p = normalizePath(path);
-  return globs.some((g) => globToRegExp(g).test(p));
-}
-function extOf(path) {
-  const base = path.slice(path.lastIndexOf("/") + 1);
-  const dot = base.lastIndexOf(".");
-  return dot > 0 ? base.slice(dot + 1) : "";
-}
-function deriveGlobs(paths2) {
-  const clean = paths2.map(normalizePath).filter(Boolean);
-  if (clean.length === 0) return ["**"];
-  const groups = /* @__PURE__ */ new Map();
-  for (const p of clean) {
-    const key = p.split("/").slice(0, -1).slice(0, 2).join("/");
-    if (!groups.has(key)) groups.set(key, /* @__PURE__ */ new Set());
-    groups.get(key).add(extOf(p));
-  }
-  if (groups.size > 4) {
-    const exts = new Set(clean.map(extOf));
-    if (exts.has("") || exts.size > 3) return ["**"];
-    return [...exts].sort().map((e) => `**/*.${e}`);
-  }
-  const out = [];
-  for (const [dir, exts] of [...groups.entries()].sort()) {
-    const only = exts.size === 1 ? [...exts][0] : "";
-    const tail = only ? `**/*.${only}` : "**";
-    out.push(dir ? `${dir}/${tail}` : tail);
-  }
-  return out;
-}
+import { existsSync as existsSync2, readdirSync, rmSync, mkdirSync as mkdirSync2 } from "node:fs";
+import { join as join3 } from "node:path";
 
 // src/filter.ts
 var KNOWN_BOTS = /* @__PURE__ */ new Set([
@@ -612,6 +865,7 @@ async function runFetch(args) {
   const p = paths(root);
   const cfg = loadConfig(p);
   const existingRules = loadRules(p);
+  if (!existsSync2(join3(p.dir, ".gitignore"))) writeText(join3(p.dir, ".gitignore"), "cache/\n");
   let state = loadState(p, repo.nameWithOwner);
   if (args.full || state.repo && state.repo !== repo.nameWithOwner) {
     if (state.repo !== repo.nameWithOwner) log(`cache belongs to ${state.repo}; starting fresh for ${repo.nameWithOwner}.`);
@@ -696,7 +950,7 @@ function writeBatches(p, pending, size) {
   const batches = buildBatches(pending, Math.max(10, size));
   const files = [];
   batches.forEach((batch, i) => {
-    const file = join2(p.batches, `${String(i + 1).padStart(3, "0")}.md`);
+    const file = join3(p.batches, `${String(i + 1).padStart(3, "0")}.md`);
     const header = `# ghost-reviewer batch ${i + 1}/${batches.length} (${batch.length} comments)
 # Format: [comment-id] PR#number @reviewer path, then the comment, then "|" lines of the code it was left on.
 
@@ -708,7 +962,7 @@ function writeBatches(p, pending, size) {
 }
 function listBatches(p) {
   try {
-    return readdirSync(p.batches).filter((f) => f.endsWith(".md")).sort().map((f) => join2(p.batches, f));
+    return readdirSync(p.batches).filter((f) => f.endsWith(".md")).sort().map((f) => join3(p.batches, f));
   } catch {
     return [];
   }
@@ -909,71 +1163,6 @@ function rulesIndex(file) {
   return rules.map((r) => `- ${r.id} | ${r.title} | ${r.globs.join(", ")} | ${r.occurrences}x${r.status === "candidate" ? " (candidate)" : ""}`).join("\n");
 }
 
-// src/render.ts
-function fence(code, lang = "") {
-  const ticks = code.includes("```") ? "````" : "```";
-  return `${ticks}${lang}
-${code}
-${ticks}`;
-}
-function langOf(globs) {
-  const m = globs.join(" ").match(/\*\.(\w+)/);
-  const ext = m?.[1] ?? "";
-  const map = { ts: "ts", tsx: "tsx", js: "js", jsx: "jsx", py: "python", go: "go", rs: "rust", rb: "ruby", java: "java", kt: "kotlin", cs: "csharp", php: "php", swift: "swift", md: "markdown" };
-  return map[ext] ?? "";
-}
-function reviewerList(rule, max = 3) {
-  const shown = rule.reviewers.slice(0, max).map((r) => `@${r.login} (${r.count})`);
-  const rest = rule.reviewers.length - shown.length;
-  return shown.join(", ") + (rest > 0 ? ` +${rest} more` : "");
-}
-function renderRule(rule, index) {
-  const lines = [
-    `### ${index}. ${rule.title}`,
-    "",
-    `\`${rule.id}\` \xB7 weight **${rule.weight}** \xB7 ${rule.occurrences} comments \xB7 ${reviewerList(rule)} \xB7 ${rule.firstSeen} \u2192 ${rule.lastSeen}`,
-    "",
-    `**Applies to:** ${rule.globs.map((g) => `\`${g}\``).join(", ")}`,
-    "",
-    rule.description
-  ];
-  if (rule.code?.bad || rule.code?.good) {
-    const lang = langOf(rule.globs);
-    if (rule.code.bad) lines.push("", "Avoid:", "", fence(rule.code.bad, lang));
-    if (rule.code.good) lines.push("", "Prefer:", "", fence(rule.code.good, lang));
-  }
-  if (rule.examples.length) {
-    lines.push("", "Evidence:");
-    for (const ex of rule.examples) lines.push(`- [PR #${ex.pr}](${ex.url}) @${ex.reviewer}: "${ex.quote.replace(/\n/g, " ")}"`);
-  }
-  return lines.join("\n");
-}
-function renderRulesMd(file) {
-  const active = file.rules.filter((r) => r.status === "active");
-  const candidates = file.rules.filter((r) => r.status === "candidate");
-  const muted = file.rules.filter((r) => r.status === "muted");
-  const out = [
-    `# Team review rules: ${file.repo}`,
-    "",
-    `> Learned by [ghost-reviewer](https://github.com/OWNER/ghost-reviewer) from ${file.source.prsScanned} merged PRs and ${file.source.commentsKept} human review comments. Generated ${file.generatedAt.slice(0, 10)}. Edit \`rules.json\` (or set \`"status": "muted"\`) to adjust; re-run \`/ghost:learn\` to update.`,
-    "",
-    `**${active.length} active rule${active.length === 1 ? "" : "s"}**, ranked by weight (recent comments from more reviewers count more).`,
-    ""
-  ];
-  active.forEach((r, i) => out.push(renderRule(r, i + 1), ""));
-  if (candidates.length) {
-    out.push(`## Candidates (${candidates.length})`, "", "Themes seen in a single PR so far. They become active when reviewers raise them in another PR.", "");
-    for (const r of candidates) out.push(`- \`${r.id}\`: ${r.title} (${r.globs.join(", ")})`);
-    out.push("");
-  }
-  if (muted.length) {
-    out.push(`## Muted (${muted.length})`, "");
-    for (const r of muted) out.push(`- \`${r.id}\`: ${r.title}`);
-    out.push("");
-  }
-  return out.join("\n");
-}
-
 // src/cli.ts
 function parseArgs(argv) {
   const out = { _: [], flags: {} };
@@ -1018,6 +1207,8 @@ Commands:
         Download review comments of merged PRs, filter noise, write batches for clustering.
   merge <clusters.json> [--batch <batch.md>]
         Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
+  diff [--base <branch> | --staged] [--as <reviewer>]
+        Print the current diff plus the learned rules whose globs match the changed files.
   rules [--index]
         Print rules.md, or a compact index of existing rules.
   render
@@ -1040,7 +1231,7 @@ var commands = {
     const cfg = loadConfig(p);
     let raw;
     try {
-      raw = JSON.parse(readFileSync2(file, "utf8"));
+      raw = JSON.parse(readFileSync3(file, "utf8"));
     } catch (e) {
       throw new GhostError("bad-clusters", `Cannot read ${file}: ${e.message}`, "Write valid JSON and retry.");
     }
@@ -1053,10 +1244,10 @@ var commands = {
     next.source = { prsScanned: state.processedPrs.length, commentsKept: comments.size, lastMergedAt: state.lastMergedAt };
     saveRules(p, next);
     const batch = strFlag(args.flags, "batch");
-    const consumed = new Set(batch && existsSync2(batch) ? batchCommentIds(readFileSync2(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds));
+    const consumed = new Set(batch && existsSync3(batch) ? batchCommentIds(readFileSync3(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds));
     const pending = readJsonl(p.pending).filter((c) => !consumed.has(c.id));
     writeJsonl(p.pending, pending);
-    if (batch && existsSync2(batch)) rmSync2(batch);
+    if (batch && existsSync3(batch)) rmSync2(batch);
     process.stdout.write(
       JSON.stringify(
         {
@@ -1068,6 +1259,21 @@ var commands = {
         null,
         2
       ) + "\n"
+    );
+  },
+  async diff(args) {
+    const root = await gitRoot(process.cwd());
+    const p = paths(root);
+    const rulesFile = requireRules(p);
+    const cfg = loadConfig(p);
+    const collected = await collectDiff(root, { staged: args.flags.staged === true, base: strFlag(args.flags, "base") ?? cfg.baseBranch });
+    const persona = strFlag(args.flags, "as")?.replace(/^@/, "");
+    process.stdout.write(
+      buildReviewContext(collected.files, rulesFile, {
+        description: collected.description,
+        persona,
+        comments: persona ? loadComments(p) : void 0
+      }) + "\n"
     );
   },
   async rules(args) {

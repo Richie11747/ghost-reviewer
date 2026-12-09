@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { loadConfig } from "./config.ts";
+import { buildReviewContext, collectDiff } from "./diff.ts";
 import { formatError, GhostError } from "./errors.ts";
 import { gitRoot } from "./github.ts";
 import { listBatches, runFetch } from "./learn.ts";
@@ -77,6 +78,8 @@ Commands:
         Download review comments of merged PRs, filter noise, write batches for clustering.
   merge <clusters.json> [--batch <batch.md>]
         Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
+  diff [--base <branch> | --staged] [--as <reviewer>]
+        Print the current diff plus the learned rules whose globs match the changed files.
   rules [--index]
         Print rules.md, or a compact index of existing rules.
   render
@@ -135,6 +138,22 @@ const commands: Record<string, Handler> = {
         null,
         2,
       ) + "\n",
+    );
+  },
+
+  async diff(args) {
+    const root = await gitRoot(process.cwd());
+    const p = paths(root);
+    const rulesFile = requireRules(p);
+    const cfg = loadConfig(p);
+    const collected = await collectDiff(root, { staged: args.flags.staged === true, base: strFlag(args.flags, "base") ?? cfg.baseBranch });
+    const persona = strFlag(args.flags, "as")?.replace(/^@/, "");
+    process.stdout.write(
+      buildReviewContext(collected.files, rulesFile, {
+        description: collected.description,
+        persona,
+        comments: persona ? loadComments(p) : undefined,
+      }) + "\n",
     );
   },
 
