@@ -50,7 +50,28 @@ function monthsBetween(first: string, last: string): string[] {
   return out;
 }
 
-export type Trend = "new" | "rising" | "steady" | "fading";
+/** Months for spans up to 18 months, quarters up to 4 years, otherwise years: always a readable chart. */
+export function activityBuckets(sortedDates: readonly string[]): { unit: string; buckets: string[]; counts: number[] } {
+  const months = monthsBetween(month(sortedDates[0]!), month(sortedDates[sortedDates.length - 1]!));
+  let unit = "month";
+  let keyOf = (m: string) => m;
+  if (months.length > 48) {
+    unit = "year";
+    keyOf = (m) => m.slice(0, 4);
+  } else if (months.length > 18) {
+    unit = "quarter";
+    keyOf = (m) => `${m.slice(0, 4)}-Q${Math.ceil(Number(m.slice(5, 7)) / 3)}`;
+  }
+  const buckets = [...new Set(months.map(keyOf))];
+  const tally = new Map<string, number>(buckets.map((b) => [b, 0]));
+  for (const d of sortedDates) {
+    const k = keyOf(month(d));
+    tally.set(k, (tally.get(k) ?? 0) + 1);
+  }
+  return { unit, buckets, counts: buckets.map((b) => tally.get(b)!) };
+}
+
+export type Trend ="new" | "rising" | "steady" | "fading";
 
 /** Compares a rule's share of review attention in the second half of the time span vs the first. */
 export function trendOf(rule: Rule, allDates: readonly string[]): Trend {
@@ -97,7 +118,7 @@ export function renderStats(input: StatsInput): string {
     "",
     `> **${prs}** merged PRs · **${kept}** human review comments from **${reviewers.size}** reviewers` +
       (dropped ? ` (${dropped} more filtered as noise: LGTMs, bots, author replies)` : "") +
-      ` · **${active.length}** recurring team rules` +
+      ` · **${active.length}** recurring team rule${active.length === 1 ? "" : "s"}` +
       (allDates.length ? ` · ${allDates[0]} → ${allDates[allDates.length - 1]}` : ""),
     "",
   ];
@@ -112,9 +133,9 @@ export function renderStats(input: StatsInput): string {
   const maxOcc = themes[0]!.occurrences;
   const covered = new Set(evidence.map((e) => e.id)).size;
   out.push(
-    `## 🔝 Top ${themes.length} things reviewers ask for`,
+    themes.length === 1 ? "## 🔝 What reviewers ask for most" : `## 🔝 Top ${themes.length} things reviewers ask for`,
     "",
-    `These ${themes.length} themes account for ${pct(themes.reduce((a, r) => a + r.occurrences, 0), kept)} of all review comments` +
+    `${themes.length === 1 ? "This theme accounts" : `These ${themes.length} themes account`} for ${pct(themes.reduce((a, r) => a + r.occurrences, 0), kept)} of all review comments` +
       (covered ? ` (all ${active.length} rules: ${pct(covered, kept)}).` : "."),
     "",
     "| # | Theme | Mentions | PRs | Raised by | Trend |",
@@ -156,10 +177,19 @@ export function renderStats(input: StatsInput): string {
 
   // Activity over time
   if (allDates.length) {
-    const months = monthsBetween(month(allDates[0]!), month(allDates[allDates.length - 1]!)).slice(-12);
-    const counts = months.map((m) => allDates.filter((d) => month(d) === m).length);
+    const { unit, buckets, counts } = activityBuckets(allDates);
     const maxCount = Math.max(...counts);
-    out.push(`## 📈 Review comments per month`, "", "```", ...months.map((m, i) => `${m}  ${bar(counts[i]!, maxCount, 30).padEnd(31)} ${counts[i]}`), "```", "", `Trend: \`${sparkline(counts)}\``, "");
+    const width = Math.max(...buckets.map((b) => b.length));
+    out.push(
+      `## 📈 Review comments per ${unit}`,
+      "",
+      "```",
+      ...buckets.map((b, i) => `${b.padEnd(width)}  ${bar(counts[i]!, maxCount, 30).padEnd(31)} ${counts[i]}`),
+      "```",
+      "",
+      `Trend: \`${sparkline(counts)}\``,
+      "",
+    );
     const trends = active.map((r) => ({ r, t: trendOf(r, allDates) }));
     const rising = trends.filter((x) => x.t === "rising" || x.t === "new").slice(0, 3);
     const fading = trends.filter((x) => x.t === "fading").slice(0, 3);

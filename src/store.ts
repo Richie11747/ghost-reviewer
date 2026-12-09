@@ -18,7 +18,6 @@ export function paths(root: string) {
     pending: join(cache, "pending.jsonl"),
     state: join(cache, "state.json"),
     batches: join(cache, "batches"),
-    clusters: join(cache, "clusters"),
   };
 }
 

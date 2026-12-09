@@ -42,8 +42,7 @@ function paths(root) {
     comments: join(cache2, "comments.jsonl"),
     pending: join(cache2, "pending.jsonl"),
     state: join(cache2, "state.json"),
-    batches: join(cache2, "batches"),
-    clusters: join(cache2, "clusters")
+    batches: join(cache2, "batches")
   };
 }
 function readJson(file, fallback) {
@@ -774,6 +773,7 @@ async function fetchMergedPrComments(opts) {
 
 // src/learn.ts
 import { existsSync as existsSync2, readdirSync, rmSync, mkdirSync as mkdirSync2 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join as join3 } from "node:path";
 
 // src/filter.ts
@@ -905,7 +905,11 @@ async function runFetch(args) {
   state.fetchedAt = (/* @__PURE__ */ new Date()).toISOString();
   writeJson(p.state, state);
   const batches = writeBatches(p, pending, cfg.batchSize);
+  const clustersDir = join3(tmpdir(), "ghost-reviewer", repo.nameWithOwner.replace(/[^A-Za-z0-9_.-]/g, "_"), "clusters");
+  rmSync(clustersDir, { recursive: true, force: true });
+  mkdirSync2(clustersDir, { recursive: true });
   return {
+    clustersDir,
     repo: repo.nameWithOwner,
     prsFetched: result.prs.length,
     prsScannedTotal: state.processedPrs.length,
@@ -1196,6 +1200,25 @@ function monthsBetween(first, last) {
   }
   return out;
 }
+function activityBuckets(sortedDates) {
+  const months = monthsBetween(month(sortedDates[0]), month(sortedDates[sortedDates.length - 1]));
+  let unit = "month";
+  let keyOf = (m) => m;
+  if (months.length > 48) {
+    unit = "year";
+    keyOf = (m) => m.slice(0, 4);
+  } else if (months.length > 18) {
+    unit = "quarter";
+    keyOf = (m) => `${m.slice(0, 4)}-Q${Math.ceil(Number(m.slice(5, 7)) / 3)}`;
+  }
+  const buckets = [...new Set(months.map(keyOf))];
+  const tally = new Map(buckets.map((b) => [b, 0]));
+  for (const d of sortedDates) {
+    const k = keyOf(month(d));
+    tally.set(k, (tally.get(k) ?? 0) + 1);
+  }
+  return { unit, buckets, counts: buckets.map((b) => tally.get(b)) };
+}
 function trendOf(rule, allDates) {
   if (allDates.length < 4 || rule.evidence.length < 2) return "steady";
   const sorted = [...allDates].sort();
@@ -1232,7 +1255,7 @@ function renderStats(input) {
   const out = [
     `# \u{1F47B} What ${input.rules.repo} reviewers keep saying`,
     "",
-    `> **${prs}** merged PRs \xB7 **${kept}** human review comments from **${reviewers.size}** reviewers` + (dropped ? ` (${dropped} more filtered as noise: LGTMs, bots, author replies)` : "") + ` \xB7 **${active.length}** recurring team rules` + (allDates.length ? ` \xB7 ${allDates[0]} \u2192 ${allDates[allDates.length - 1]}` : ""),
+    `> **${prs}** merged PRs \xB7 **${kept}** human review comments from **${reviewers.size}** reviewers` + (dropped ? ` (${dropped} more filtered as noise: LGTMs, bots, author replies)` : "") + ` \xB7 **${active.length}** recurring team rule${active.length === 1 ? "" : "s"}` + (allDates.length ? ` \xB7 ${allDates[0]} \u2192 ${allDates[allDates.length - 1]}` : ""),
     ""
   ];
   if (!active.length) {
@@ -1243,9 +1266,9 @@ function renderStats(input) {
   const maxOcc = themes[0].occurrences;
   const covered = new Set(evidence.map((e) => e.id)).size;
   out.push(
-    `## \u{1F51D} Top ${themes.length} things reviewers ask for`,
+    themes.length === 1 ? "## \u{1F51D} What reviewers ask for most" : `## \u{1F51D} Top ${themes.length} things reviewers ask for`,
     "",
-    `These ${themes.length} themes account for ${pct(themes.reduce((a, r) => a + r.occurrences, 0), kept)} of all review comments` + (covered ? ` (all ${active.length} rules: ${pct(covered, kept)}).` : "."),
+    `${themes.length === 1 ? "This theme accounts" : `These ${themes.length} themes account`} for ${pct(themes.reduce((a, r) => a + r.occurrences, 0), kept)} of all review comments` + (covered ? ` (all ${active.length} rules: ${pct(covered, kept)}).` : "."),
     "",
     "| # | Theme | Mentions | PRs | Raised by | Trend |",
     "|--:|---|---|--:|---|---|"
@@ -1282,10 +1305,19 @@ function renderStats(input) {
   }
   out.push("");
   if (allDates.length) {
-    const months = monthsBetween(month(allDates[0]), month(allDates[allDates.length - 1])).slice(-12);
-    const counts = months.map((m) => allDates.filter((d) => month(d) === m).length);
+    const { unit, buckets, counts } = activityBuckets(allDates);
     const maxCount = Math.max(...counts);
-    out.push(`## \u{1F4C8} Review comments per month`, "", "```", ...months.map((m, i) => `${m}  ${bar(counts[i], maxCount, 30).padEnd(31)} ${counts[i]}`), "```", "", `Trend: \`${sparkline(counts)}\``, "");
+    const width = Math.max(...buckets.map((b) => b.length));
+    out.push(
+      `## \u{1F4C8} Review comments per ${unit}`,
+      "",
+      "```",
+      ...buckets.map((b, i) => `${b.padEnd(width)}  ${bar(counts[i], maxCount, 30).padEnd(31)} ${counts[i]}`),
+      "```",
+      "",
+      `Trend: \`${sparkline(counts)}\``,
+      ""
+    );
     const trends = active.map((r) => ({ r, t: trendOf(r, allDates) }));
     const rising = trends.filter((x) => x.t === "rising" || x.t === "new").slice(0, 3);
     const fading = trends.filter((x) => x.t === "fading").slice(0, 3);

@@ -48,7 +48,8 @@ For each batch file listed in `batches` (in order):
    chatter, praise. Leave those comments out entirely (it's fine to leave most comments out).
 3. Prefer `update` of an existing rule id over `create`. Only create when no existing rule fits.
    Never create two rules for the same idea.
-4. Write the result with the Write tool to `.claude/ghost/cache/clusters/<batch-number>.json`:
+4. Write the result with the Write tool to `<clustersDir>/<batch-number>.json`, where `clustersDir` comes
+   from the fetch summary (it is outside the repo on purpose: `.claude/` is a protected path):
 
 ```json
 {
@@ -78,7 +79,7 @@ For each batch file listed in `batches` (in order):
 5. Merge it:
 
 ```
-node "${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs" merge .claude/ghost/cache/clusters/<batch-number>.json --batch <batch-file>
+node "${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs" merge "<clustersDir>/<batch-number>.json" --batch "<batch-file>"
 ```
 
    If it reports a validation error, fix the JSON and run merge again. The merge is idempotent.

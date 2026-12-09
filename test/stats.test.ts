@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bar, renderStats, sparkline, trendOf } from "../src/stats.ts";
+import { activityBuckets, bar, renderStats, sparkline, trendOf } from "../src/stats.ts";
 import type { EvidenceRef, Rule, RulesFile } from "../src/types.ts";
 
 function ev(id: string, pr: number, reviewer: string, date: string, path = "src/api/a.ts"): EvidenceRef {
@@ -63,6 +63,17 @@ test("renders all sections with correct numbers from rules.json alone", () => {
   assert.match(md, /Hotspots[\s\S]*`src\/api\/` \| 6/);
   assert.match(md, /quote old-theme/);
   assert.doesNotMatch(md, /Title muted/);
+});
+
+test("activity buckets adapt to the time span", () => {
+  assert.equal(activityBuckets(["2026-01-05", "2026-03-01"]).unit, "month");
+  const q = activityBuckets(["2024-01-05", "2024-02-01", "2025-11-30"]);
+  assert.equal(q.unit, "quarter");
+  assert.equal(q.buckets[0], "2024-Q1");
+  assert.equal(q.counts[0], 2);
+  assert.equal(q.buckets.length, 8);
+  const y = activityBuckets(["2019-09-02", "2026-11-26"]);
+  assert.deepEqual([y.unit, y.buckets.length, y.counts[0], y.counts.at(-1)], ["year", 8, 1, 1]);
 });
 
 test("handles a repo with no active rules", () => {

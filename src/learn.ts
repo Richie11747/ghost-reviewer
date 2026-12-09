@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, rmSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "./config.ts";
 import { GhostError } from "./errors.ts";
@@ -26,6 +27,8 @@ export interface FetchArgs {
 }
 
 export interface FetchSummary {
+  /** Where Claude should write cluster files (outside the repo's protected .claude/ dir). */
+  clustersDir: string;
   repo: string;
   prsFetched: number;
   prsScannedTotal: number;
@@ -98,7 +101,14 @@ export async function runFetch(args: FetchArgs): Promise<FetchSummary> {
 
   const batches = writeBatches(p, pending, cfg.batchSize);
 
+  // Claude writes its cluster JSON here. It must live outside .claude/: Claude Code's Write tool
+  // treats .claude/ as a protected path.
+  const clustersDir = join(tmpdir(), "ghost-reviewer", repo.nameWithOwner.replace(/[^A-Za-z0-9_.-]/g, "_"), "clusters");
+  rmSync(clustersDir, { recursive: true, force: true });
+  mkdirSync(clustersDir, { recursive: true });
+
   return {
+    clustersDir,
     repo: repo.nameWithOwner,
     prsFetched: result.prs.length,
     prsScannedTotal: state.processedPrs.length,
