@@ -1,0 +1,7 @@
+node_modules/
+*.log
+.claude/ghost/cache/
+.DS_Store
+# local state of other Claude Code tooling
+.claude-flow/
+.swarm/

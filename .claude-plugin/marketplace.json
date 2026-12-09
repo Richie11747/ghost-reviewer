@@ -1,0 +1,12 @@
+{
+  "name": "ghost-reviewer",
+  "description": "ghost-reviewer: your senior reviewers' feedback, applied before you push.",
+  "owner": { "name": "ghost-reviewer contributors" },
+  "plugins": [
+    {
+      "name": "ghost",
+      "source": "./",
+      "description": "Learns your team's unwritten code review rules from GitHub PR history and checks changes against them before you push."
+    }
+  ]
+}

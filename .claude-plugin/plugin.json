@@ -1,0 +1,11 @@
+{
+  "name": "ghost",
+  "displayName": "ghost-reviewer",
+  "version": "0.1.0",
+  "description": "Learns your team's unwritten code review rules from GitHub PR history and checks Claude's changes against them before you push.",
+  "author": { "name": "ghost-reviewer contributors" },
+  "homepage": "https://github.com/OWNER/ghost-reviewer",
+  "repository": "https://github.com/OWNER/ghost-reviewer",
+  "license": "MIT",
+  "keywords": ["code-review", "github", "conventions", "pull-requests", "team-rules", "linting"]
+}
