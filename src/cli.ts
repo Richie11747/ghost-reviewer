@@ -226,7 +226,7 @@ async function setStatus(args: ParsedArgs, status: RuleStatus): Promise<void> {
   const p = await repoPaths();
   const file = requireRules(p);
   const rule = file.rules.find((r) => r.id === id);
-  if (!rule) throw new GhostError("unknown-rule", `No rule with id "${id}".`, "Run `ghost rules --index` to list ids.");
+  if (!rule) throw new GhostError("unknown-rule", `No rule with id "${id}".`, "Run `/ghost:rules` to list ids.");
   const cfg = loadConfig(p);
   rule.status = status;
   const comments = new Map(loadComments(p).map((c) => [c.id, c]));

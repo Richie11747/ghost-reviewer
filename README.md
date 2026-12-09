@@ -30,6 +30,7 @@ evidence-backed rules (*"raised 14× by @martin and @eva in 11 PRs"*), and puts 
 | 🔍 **`/ghost:review`** | Checks your diff (vs. base branch, or staged) against the rules for the files you touched: `file:line`, rule, why, fix. Optionally *in the voice of* a specific reviewer |
 | ✍️ **Edit hook** | When Claude is about to edit a file, the ≤5 most important rules for that path are slipped into its context. No network, ~90 ms |
 | 👀 **`/ghost:review --pr 123`** | Same check on a teammate's open pull request, downloaded with `gh`: review it against the team's rules before you approve |
+| 🗂️ **`/ghost:rules`** | List the learned rules, `mute`/`unmute` one, or re-render `rules.md` after hand edits |
 | 🩺 **`/ghost:doctor`** | One command that checks Node, git, `gh` login, GitHub remote and API quota, learned rules, interrupted runs and hook speed, and tells you how to fix anything red |
 | 📊 **`/ghost:stats`** | A shareable "what our reviewers keep saying" report: top themes, who cares about what, trends, hotspots |
 
@@ -222,7 +223,7 @@ And `/ghost:review --as lovelydinosaur` on a branch that imports a private modul
 }
 ```
 
-Edit it by hand if you like (then `ghost render` refreshes `rules.md`), or silence a rule with
+Edit it by hand if you like (then `/ghost:rules render` refreshes `rules.md`), or silence a rule with `/ghost:rules mute <id>` or
 `"status": "muted"`. Muted rules survive re-learning.
 
 ## Configuration

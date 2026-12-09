@@ -1003,7 +1003,7 @@ ${auth.err}`;
     const sample = rules.rules.find((r) => r.status === "active")?.evidence.find((e) => e.path)?.path ?? "src/index.ts";
     const ms = await timeHook(root, sample);
     if (ms === null) checks.push({ name: "Edit hook", status: "warn", detail: "could not run dist/hook.mjs", fix: "Reinstall the plugin: `/plugin install ghost@ghost-reviewer`." });
-    else checks.push({ name: "Edit hook", status: ms < 200 ? "ok" : "warn", detail: `${Math.round(ms)} ms per edit (incl. Node startup)`, fix: ms < 200 ? void 0 : "Large rules.json? Mute rarely useful rules with `ghost mute <id>`." });
+    else checks.push({ name: "Edit hook", status: ms < 200 ? "ok" : "warn", detail: `${Math.round(ms)} ms per edit (incl. Node startup)`, fix: ms < 200 ? void 0 : "Large rules.json? Mute rarely useful rules with `/ghost:rules mute <id>`." });
   }
   return checks;
 }
@@ -1757,7 +1757,7 @@ async function setStatus(args, status) {
   const p = await repoPaths();
   const file = requireRules(p);
   const rule = file.rules.find((r) => r.id === id);
-  if (!rule) throw new GhostError("unknown-rule", `No rule with id "${id}".`, "Run `ghost rules --index` to list ids.");
+  if (!rule) throw new GhostError("unknown-rule", `No rule with id "${id}".`, "Run `/ghost:rules` to list ids.");
   const cfg = loadConfig(p);
   rule.status = status;
   const comments = new Map(loadComments(p).map((c) => [c.id, c]));

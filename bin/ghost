@@ -1,3 +1,0 @@
-#!/usr/bin/env sh
-# Convenience wrapper: plugin bin/ is on the Bash tool PATH while ghost is enabled.
-exec node "$(dirname "$0")/../dist/cli.mjs" "$@"
