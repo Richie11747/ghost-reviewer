@@ -7,6 +7,7 @@ import { gitRoot } from "./github.ts";
 import { listBatches, runFetch } from "./learn.ts";
 import { applyOps, batchCommentIds, recompute, rulesIndex, sortRules, validateClusterFile } from "./merge.ts";
 import { renderRulesMd } from "./render.ts";
+import { renderStats } from "./stats.ts";
 import {
   emptyRules,
   loadComments,
@@ -80,6 +81,8 @@ Commands:
         Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
   diff [--base <branch> | --staged] [--as <reviewer>]
         Print the current diff plus the learned rules whose globs match the changed files.
+  stats [--top N] [--out file.md]
+        Shareable markdown overview: top themes, who asks for what, trends, hotspots.
   rules [--index]
         Print rules.md, or a compact index of existing rules.
   render
@@ -155,6 +158,17 @@ const commands: Record<string, Handler> = {
         comments: persona ? loadComments(p) : undefined,
       }) + "\n",
     );
+  },
+
+  async stats(args) {
+    const p = await repoPaths();
+    const rulesFile = requireRules(p);
+    const state = existsSync(p.state) ? loadState(p, rulesFile.repo) : null;
+    const md = renderStats({ rules: rulesFile, comments: loadComments(p), state, top: intFlag(args.flags, "top") });
+    const out = strFlag(args.flags, "out") ?? p.statsMd;
+    writeText(out, md);
+    process.stdout.write(md);
+    process.stderr.write(`ghost: wrote ${out}\n`);
   },
 
   async rules(args) {

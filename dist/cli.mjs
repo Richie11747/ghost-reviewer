@@ -513,8 +513,8 @@ function buildReviewContext(files, rulesFile, opts) {
   out.push("## Rules in scope", "");
   for (const { rule, label } of inScope.values()) {
     out.push(`### ${label} \`${rule.id}\`: ${rule.title}`);
-    const prCount = new Set(rule.evidence.map((e) => e.pr)).size;
-    out.push(`${rule.occurrences} review comments in ${prCount} PR${prCount === 1 ? "" : "s"} by ${reviewerList(rule)} \xB7 applies to ${rule.globs.join(", ")}`);
+    const prCount2 = new Set(rule.evidence.map((e) => e.pr)).size;
+    out.push(`${rule.occurrences} review comments in ${prCount2} PR${prCount2 === 1 ? "" : "s"} by ${reviewerList(rule)} \xB7 applies to ${rule.globs.join(", ")}`);
     out.push(rule.description);
     if (rule.code?.bad) out.push(`Avoid:
 \`\`\`
@@ -934,10 +934,10 @@ function formatComment(c) {
   return lines.join("\n");
 }
 function buildBatches(comments, size) {
-  const dirOf = (c) => (c.path ?? "~").split("/").slice(0, 2).join("/");
+  const dirOf2 = (c) => (c.path ?? "~").split("/").slice(0, 2).join("/");
   const sorted = [...comments].sort((a, b) => {
-    const da = dirOf(a);
-    const db = dirOf(b);
+    const da = dirOf2(a);
+    const db = dirOf2(b);
     return da === db ? a.pr - b.pr || a.id.localeCompare(b.id) : da.localeCompare(db);
   });
   const out = [];
@@ -1163,6 +1163,158 @@ function rulesIndex(file) {
   return rules.map((r) => `- ${r.id} | ${r.title} | ${r.globs.join(", ")} | ${r.occurrences}x${r.status === "candidate" ? " (candidate)" : ""}`).join("\n");
 }
 
+// src/stats.ts
+var BLOCKS = ["", "\u258F", "\u258E", "\u258D", "\u258C", "\u258B", "\u258A", "\u2589"];
+function bar(value, max, width = 12) {
+  if (max <= 0 || value <= 0) return "";
+  const eighths = Math.max(1, Math.round(value / max * width * 8));
+  return "\u2588".repeat(Math.floor(eighths / 8)) + BLOCKS[eighths % 8];
+}
+var SPARKS = "\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588";
+function sparkline(values) {
+  const max = Math.max(...values, 0);
+  if (max === 0) return values.map(() => SPARKS[0]).join("");
+  return values.map((v) => SPARKS[Math.min(7, Math.round(v / max * 7))]).join("");
+}
+function pct(n, d) {
+  return d ? `${Math.round(n / d * 100)}%` : "0%";
+}
+function month(date) {
+  return date.slice(0, 7);
+}
+function monthsBetween(first, last) {
+  const out = [];
+  let [y, m] = first.split("-").map(Number);
+  const [ly, lm] = last.split("-").map(Number);
+  while (y < ly || y === ly && m <= lm) {
+    out.push(`${y}-${String(m).padStart(2, "0")}`);
+    m++;
+    if (m === 13) {
+      m = 1;
+      y++;
+    }
+  }
+  return out;
+}
+function trendOf(rule, allDates) {
+  if (allDates.length < 4 || rule.evidence.length < 2) return "steady";
+  const sorted = [...allDates].sort();
+  const mid = sorted[Math.floor(sorted.length / 2)];
+  const firstTotal = sorted.filter((d) => d < mid).length || 1;
+  const secondTotal = sorted.length - firstTotal || 1;
+  const first = rule.evidence.filter((e) => e.date < mid).length;
+  const second = rule.evidence.length - first;
+  if (first === 0) return second >= 2 ? "new" : "steady";
+  const ratio = second / secondTotal / (first / firstTotal);
+  if (ratio >= 1.5) return "rising";
+  if (ratio <= 0.6) return "fading";
+  return "steady";
+}
+var TREND_ICON = { new: "\u{1F195} new", rising: "\u2197 rising", steady: "\u2192 steady", fading: "\u2198 fading" };
+function prCount(rule) {
+  return new Set(rule.evidence.map((e) => e.pr)).size;
+}
+function dirOf(path) {
+  const segs = path.split("/");
+  return segs.length <= 1 ? "(repo root)" : segs.slice(0, Math.min(2, segs.length - 1)).join("/") + "/";
+}
+function renderStats(input) {
+  const top = input.top ?? 10;
+  const active = input.rules.rules.filter((r) => r.status === "active");
+  const evidence = active.flatMap((r) => r.evidence.map((e) => ({ ...e, rule: r })));
+  const comments = input.comments.length ? input.comments : null;
+  const datedItems = comments ? comments.map((c) => ({ date: c.createdAt.slice(0, 10), author: c.author, path: c.path })) : evidence.map((e) => ({ date: e.date, author: e.reviewer, path: e.path }));
+  const allDates = datedItems.map((d) => d.date).filter(Boolean).sort();
+  const dropped = Object.values(input.state?.dropped ?? {}).reduce((a, b) => a + b, 0);
+  const kept = comments?.length ?? input.rules.source.commentsKept;
+  const prs = input.state?.processedPrs.length ?? input.rules.source.prsScanned;
+  const reviewers = new Set(datedItems.map((d) => d.author));
+  const out = [
+    `# \u{1F47B} What ${input.rules.repo} reviewers keep saying`,
+    "",
+    `> **${prs}** merged PRs \xB7 **${kept}** human review comments from **${reviewers.size}** reviewers` + (dropped ? ` (${dropped} more filtered as noise: LGTMs, bots, author replies)` : "") + ` \xB7 **${active.length}** recurring team rules` + (allDates.length ? ` \xB7 ${allDates[0]} \u2192 ${allDates[allDates.length - 1]}` : ""),
+    ""
+  ];
+  if (!active.length) {
+    out.push("No recurring rules yet. Run `/ghost:learn` (or scan more PRs with `--prs 500`).");
+    return out.join("\n") + "\n";
+  }
+  const themes = active.slice().sort((a, b) => b.occurrences - a.occurrences || b.weight - a.weight).slice(0, top);
+  const maxOcc = themes[0].occurrences;
+  const covered = new Set(evidence.map((e) => e.id)).size;
+  out.push(
+    `## \u{1F51D} Top ${themes.length} things reviewers ask for`,
+    "",
+    `These ${themes.length} themes account for ${pct(themes.reduce((a, r) => a + r.occurrences, 0), kept)} of all review comments` + (covered ? ` (all ${active.length} rules: ${pct(covered, kept)}).` : "."),
+    "",
+    "| # | Theme | Mentions | PRs | Raised by | Trend |",
+    "|--:|---|---|--:|---|---|"
+  );
+  themes.forEach((r, i) => {
+    const by = r.reviewers.slice(0, 2).map((rv) => `@${rv.login} ${rv.count}`).join(", ") + (r.reviewers.length > 2 ? ` +${r.reviewers.length - 2}` : "");
+    out.push(`| ${i + 1} | **${r.title}**<br><sub>\`${r.globs.join("`, `")}\`</sub> | \`${bar(r.occurrences, maxOcc)}\` ${r.occurrences} | ${prCount(r)} | ${by} | ${TREND_ICON[trendOf(r, allDates)]} |`);
+  });
+  out.push("");
+  const totalsByReviewer = /* @__PURE__ */ new Map();
+  for (const d of datedItems) totalsByReviewer.set(d.author, (totalsByReviewer.get(d.author) ?? 0) + 1);
+  const ruleTotals = new Map(active.map((r) => [r.id, r.occurrences]));
+  const evidenceTotal = evidence.length || 1;
+  const topReviewers = [...totalsByReviewer.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8);
+  out.push("## \u{1F9D1}\u200D\u2696\uFE0F Who cares about what", "", "| Reviewer | Comments | Most often asks for | Signature theme |", "|---|--:|---|---|");
+  for (const [login, total] of topReviewers) {
+    const mine = evidence.filter((e) => e.reviewer === login);
+    const perRule = /* @__PURE__ */ new Map();
+    for (const e of mine) perRule.set(e.rule.id, (perRule.get(e.rule.id) ?? 0) + 1);
+    const ranked = [...perRule.entries()].sort((a, b) => b[1] - a[1]);
+    const titleOf = (id) => active.find((r) => r.id === id).title;
+    const focus = ranked.slice(0, 2).map(([id, n]) => `${titleOf(id)} (${n})`).join("; ") || "\u2013";
+    let signature = "\u2013";
+    if (mine.length >= 3) {
+      let best = null;
+      for (const [id, n] of perRule) {
+        if (n < 2) continue;
+        const lift = n / mine.length / (ruleTotals.get(id) / evidenceTotal);
+        if (!best || lift > best.lift) best = { id, lift };
+      }
+      if (best && best.lift >= 1.5) signature = `${titleOf(best.id)} (${best.lift.toFixed(1)}\xD7 team avg)`;
+    }
+    out.push(`| @${login} | ${total} | ${focus} | ${signature} |`);
+  }
+  out.push("");
+  if (allDates.length) {
+    const months = monthsBetween(month(allDates[0]), month(allDates[allDates.length - 1])).slice(-12);
+    const counts = months.map((m) => allDates.filter((d) => month(d) === m).length);
+    const maxCount = Math.max(...counts);
+    out.push(`## \u{1F4C8} Review comments per month`, "", "```", ...months.map((m, i) => `${m}  ${bar(counts[i], maxCount, 30).padEnd(31)} ${counts[i]}`), "```", "", `Trend: \`${sparkline(counts)}\``, "");
+    const trends = active.map((r) => ({ r, t: trendOf(r, allDates) }));
+    const rising = trends.filter((x) => x.t === "rising" || x.t === "new").slice(0, 3);
+    const fading = trends.filter((x) => x.t === "fading").slice(0, 3);
+    if (rising.length) out.push(`**Heating up:** ${rising.map((x) => x.r.title).join(" \xB7 ")}`, "");
+    if (fading.length) out.push(`**Cooling down** (fewer reminders needed lately): ${fading.map((x) => x.r.title).join(" \xB7 ")}`, "");
+  }
+  const withPath = datedItems.filter((d) => d.path);
+  if (withPath.length) {
+    const byDir = /* @__PURE__ */ new Map();
+    for (const d of withPath) byDir.set(dirOf(d.path), (byDir.get(dirOf(d.path)) ?? 0) + 1);
+    const dirs = [...byDir.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
+    out.push("## \u{1F525} Hotspots", "", "| Where | Review comments | Most common theme |", "|---|--:|---|");
+    for (const [dir, n] of dirs) {
+      const themeCounts = /* @__PURE__ */ new Map();
+      for (const e of evidence) if (e.path && dirOf(e.path) === dir) themeCounts.set(e.rule.title, (themeCounts.get(e.rule.title) ?? 0) + 1);
+      const theme = [...themeCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "\u2013";
+      out.push(`| \`${dir}\` | ${n} | ${theme} |`);
+    }
+    out.push("");
+  }
+  const quotes = themes.slice(0, 3).flatMap((r) => r.examples.slice(0, 1).map((ex) => ({ r, ex })));
+  if (quotes.length) {
+    out.push("## \u{1F4AC} Straight from the reviews", "");
+    for (const { r, ex } of quotes) out.push(`> "${ex.quote}"<br>\u2014 @${ex.reviewer} in [#${ex.pr}](${ex.url}) \xB7 _${r.title}_`, "");
+  }
+  out.push("---", "", `<sub>Generated by [ghost-reviewer](https://github.com/OWNER/ghost-reviewer) on ${input.rules.generatedAt.slice(0, 10)}. Rules: \`.claude/ghost/rules.md\`.</sub>`);
+  return out.join("\n") + "\n";
+}
+
 // src/cli.ts
 function parseArgs(argv) {
   const out = { _: [], flags: {} };
@@ -1209,6 +1361,8 @@ Commands:
         Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
   diff [--base <branch> | --staged] [--as <reviewer>]
         Print the current diff plus the learned rules whose globs match the changed files.
+  stats [--top N] [--out file.md]
+        Shareable markdown overview: top themes, who asks for what, trends, hotspots.
   rules [--index]
         Print rules.md, or a compact index of existing rules.
   render
@@ -1275,6 +1429,17 @@ var commands = {
         comments: persona ? loadComments(p) : void 0
       }) + "\n"
     );
+  },
+  async stats(args) {
+    const p = await repoPaths();
+    const rulesFile = requireRules(p);
+    const state = existsSync3(p.state) ? loadState(p, rulesFile.repo) : null;
+    const md = renderStats({ rules: rulesFile, comments: loadComments(p), state, top: intFlag(args.flags, "top") });
+    const out = strFlag(args.flags, "out") ?? p.statsMd;
+    writeText(out, md);
+    process.stdout.write(md);
+    process.stderr.write(`ghost: wrote ${out}
+`);
   },
   async rules(args) {
     const p = await repoPaths();
