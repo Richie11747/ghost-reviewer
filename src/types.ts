@@ -55,9 +55,21 @@ export interface Rule {
   lastSeen: string;
   examples: RuleExample[];
   code?: CodeExample;
-  /** Comment ids that back this rule. The source of truth for every derived number. */
-  evidence: string[];
+  /**
+   * The comments that back this rule. The source of truth for every derived number.
+   * Stored compactly so rules.json is self-contained (the comment cache is not committed).
+   */
+  evidence: EvidenceRef[];
   status: RuleStatus;
+}
+
+export interface EvidenceRef {
+  id: string;
+  pr: number;
+  reviewer: string;
+  /** YYYY-MM-DD */
+  date: string;
+  path?: string;
 }
 
 export interface RulesFile {

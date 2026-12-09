@@ -1,6 +1,25 @@
 #!/usr/bin/env node
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { loadConfig } from "./config.ts";
 import { formatError, GhostError } from "./errors.ts";
-import { runFetch } from "./learn.ts";
+import { gitRoot } from "./github.ts";
+import { listBatches, runFetch } from "./learn.ts";
+import { applyOps, batchCommentIds, recompute, rulesIndex, sortRules, validateClusterFile } from "./merge.ts";
+import { renderRulesMd } from "./render.ts";
+import {
+  emptyRules,
+  loadComments,
+  loadRules,
+  loadState,
+  paths,
+  readJsonl,
+  requireRules,
+  writeJson,
+  writeJsonl,
+  writeText,
+  type Paths,
+} from "./store.ts";
+import type { ReviewComment, RulesFile, RuleStatus } from "./types.ts";
 
 /**
  * ghost CLI — the deterministic half of ghost-reviewer.
@@ -56,11 +75,95 @@ Usage: ghost <command> [options]
 Commands:
   fetch [--prs N] [--full] [--repo owner/name]
         Download review comments of merged PRs, filter noise, write batches for clustering.
+  merge <clusters.json> [--batch <batch.md>]
+        Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
+  rules [--index]
+        Print rules.md, or a compact index of existing rules.
+  render
+        Re-render rules.md from rules.json (after manual edits).
+  mute <rule-id> | unmute <rule-id>
+        Silence a rule without deleting it (survives re-learning).
 `;
 
 type Handler = (args: ParsedArgs) => Promise<void>;
 
+async function repoPaths(): Promise<Paths> {
+  return paths(await gitRoot(process.cwd()));
+}
+
+function saveRules(p: Paths, file: RulesFile): void {
+  writeJson(p.rulesJson, file);
+  writeText(p.rulesMd, renderRulesMd(file));
+}
+
 const commands: Record<string, Handler> = {
+  async merge(args) {
+    const file = args._[0];
+    if (!file) throw new GhostError("usage", "Usage: ghost merge <clusters.json> [--batch <batch.md>]");
+    const p = await repoPaths();
+    const cfg = loadConfig(p);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(file, "utf8"));
+    } catch (e) {
+      throw new GhostError("bad-clusters", `Cannot read ${file}: ${(e as Error).message}`, "Write valid JSON and retry.");
+    }
+    const clusters = validateClusterFile(raw, file);
+    const comments = new Map(loadComments(p).map((c) => [c.id, c]));
+    const state = loadState(p, "");
+    const current = loadRules(p) ?? emptyRules(state.repo);
+    const { file: next, report } = applyOps(current, clusters.ops, { comments, now: new Date(), minOccurrences: cfg.minOccurrences });
+    next.repo = state.repo || next.repo;
+    next.source = { prsScanned: state.processedPrs.length, commentsKept: comments.size, lastMergedAt: state.lastMergedAt };
+    saveRules(p, next);
+
+    // Mark the batch (or at least the referenced comments) as clustered.
+    const batch = strFlag(args.flags, "batch");
+    const consumed = new Set(batch && existsSync(batch) ? batchCommentIds(readFileSync(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds));
+    const pending = readJsonl<ReviewComment>(p.pending).filter((c) => !consumed.has(c.id));
+    writeJsonl(p.pending, pending);
+    if (batch && existsSync(batch)) rmSync(batch);
+
+    process.stdout.write(
+      JSON.stringify(
+        {
+          ...report,
+          rules: { active: next.rules.filter((r) => r.status === "active").length, candidates: next.rules.filter((r) => r.status === "candidate").length },
+          pendingComments: pending.length,
+          remainingBatches: listBatches(p).length,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+  },
+
+  async rules(args) {
+    const p = await repoPaths();
+    const file = loadRules(p);
+    if (args.flags.index) {
+      process.stdout.write(rulesIndex(file) + "\n");
+      return;
+    }
+    if (!file) throw new GhostError("no-rules", "No rules yet.", "Run /ghost:learn first.");
+    process.stdout.write(renderRulesMd(file));
+  },
+
+  async render() {
+    const p = await repoPaths();
+    const file = requireRules(p);
+    saveRules(p, file);
+    process.stdout.write(`wrote ${p.rulesMd}\n`);
+  },
+
+  async mute(args) {
+    await setStatus(args, "muted");
+  },
+
+  async unmute(args) {
+    await setStatus(args, "active");
+  },
+
   async fetch(args) {
     const summary = await runFetch({
       cwd: process.cwd(),
@@ -71,6 +174,21 @@ const commands: Record<string, Handler> = {
     process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
   },
 };
+
+async function setStatus(args: ParsedArgs, status: RuleStatus): Promise<void> {
+  const id = args._[0];
+  if (!id) throw new GhostError("usage", `Usage: ghost ${status === "muted" ? "mute" : "unmute"} <rule-id>`);
+  const p = await repoPaths();
+  const file = requireRules(p);
+  const rule = file.rules.find((r) => r.id === id);
+  if (!rule) throw new GhostError("unknown-rule", `No rule with id "${id}".`, "Run `ghost rules --index` to list ids.");
+  const cfg = loadConfig(p);
+  rule.status = status;
+  const comments = new Map(loadComments(p).map((c) => [c.id, c]));
+  file.rules = sortRules(file.rules.map((r) => (r.id === id ? recompute(r, { comments, now: new Date(), minOccurrences: cfg.minOccurrences }) : r)));
+  saveRules(p, file);
+  process.stdout.write(`${id}: ${file.rules.find((r) => r.id === id)!.status}\n`);
+}
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));

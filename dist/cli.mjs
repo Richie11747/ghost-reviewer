@@ -1,5 +1,12 @@
 #!/usr/bin/env node
 
+// src/cli.ts
+import { existsSync as existsSync2, readFileSync as readFileSync2, rmSync as rmSync2 } from "node:fs";
+
+// src/store.ts
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
 // src/errors.ts
 var GhostError = class extends Error {
   hint;
@@ -21,13 +28,7 @@ function formatError(err) {
   Please report this at https://github.com/OWNER/ghost-reviewer/issues`;
 }
 
-// src/learn.ts
-import { readdirSync, rmSync, mkdirSync as mkdirSync2 } from "node:fs";
-import { join as join2 } from "node:path";
-
 // src/store.ts
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 function paths(root) {
   const dir = join(root, ".claude", "ghost");
   const cache2 = join(dir, "cache");
@@ -81,12 +82,28 @@ function appendJsonl(file, rows) {
   mkdirSync(dirname(file), { recursive: true });
   appendFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
 }
+function emptyRules(repo) {
+  return {
+    version: 1,
+    repo,
+    generatedAt: (/* @__PURE__ */ new Date(0)).toISOString(),
+    source: { prsScanned: 0, commentsKept: 0, lastMergedAt: null },
+    rules: []
+  };
+}
 function loadRules(p) {
   const data = readJson(p.rulesJson, null);
   if (data && data.version !== 1) {
     throw new GhostError("rules-version", `Unsupported rules.json version ${String(data.version)}.`, "Update the ghost plugin.");
   }
   return data;
+}
+function requireRules(p) {
+  const rules = loadRules(p);
+  if (!rules || rules.rules.length === 0) {
+    throw new GhostError("no-rules", "No rules found in .claude/ghost/rules.json.", "Run /ghost:learn first.");
+  }
+  return rules;
 }
 function loadState(p, repo) {
   return readJson(p.state, {
@@ -115,184 +132,6 @@ var DEFAULT_CONFIG = {
 function loadConfig(p) {
   const user = readJson(p.config, {});
   return { ...DEFAULT_CONFIG, ...user };
-}
-
-// src/glob.ts
-var cache = /* @__PURE__ */ new Map();
-function normalizePath(p) {
-  let out = p.replace(/\\/g, "/");
-  while (out.startsWith("./")) out = out.slice(2);
-  return out.replace(/^\/+/, "");
-}
-function globToRegExp(glob) {
-  const cached = cache.get(glob);
-  if (cached) return cached;
-  let g = normalizePath(glob.trim());
-  if (g === "" || g === "**") g = "**";
-  else if (!g.includes("/")) g = `**/${g}`;
-  else if (g.endsWith("/")) g = `${g}**`;
-  const re = new RegExp(`^${translate(g)}$`);
-  cache.set(glob, re);
-  return re;
-}
-function translate(g) {
-  let out = "";
-  let i = 0;
-  while (i < g.length) {
-    const c = g[i];
-    if (c === "*") {
-      if (g[i + 1] === "*") {
-        const prevSlash = i === 0 || g[i - 1] === "/";
-        const nextSlash = g[i + 2] === "/";
-        if (prevSlash && nextSlash) {
-          out += "(?:.*/)?";
-          i += 3;
-          continue;
-        }
-        out += ".*";
-        i += 2;
-        continue;
-      }
-      out += "[^/]*";
-      i++;
-      continue;
-    }
-    if (c === "?") {
-      out += "[^/]";
-      i++;
-      continue;
-    }
-    if (c === "[") {
-      const close = g.indexOf("]", i + 1);
-      if (close > i + 1) {
-        let body = g.slice(i + 1, close);
-        if (body.startsWith("!")) body = "^" + body.slice(1);
-        out += `[${body.replace(/\\/g, "\\\\")}]`;
-        i = close + 1;
-        continue;
-      }
-    }
-    if (c === "{") {
-      const close = matchingBrace(g, i);
-      if (close > 0) {
-        const parts = splitTopLevel(g.slice(i + 1, close));
-        out += `(?:${parts.map(translate).join("|")})`;
-        i = close + 1;
-        continue;
-      }
-    }
-    out += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-    i++;
-  }
-  return out;
-}
-function matchingBrace(s, open) {
-  let depth = 0;
-  for (let i = open; i < s.length; i++) {
-    if (s[i] === "{") depth++;
-    else if (s[i] === "}" && --depth === 0) return i;
-  }
-  return -1;
-}
-function splitTopLevel(s) {
-  const parts = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === "{") depth++;
-    else if (s[i] === "}") depth--;
-    else if (s[i] === "," && depth === 0) {
-      parts.push(s.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(s.slice(start));
-  return parts;
-}
-function matchAny(path, globs) {
-  const p = normalizePath(path);
-  return globs.some((g) => globToRegExp(g).test(p));
-}
-
-// src/filter.ts
-var KNOWN_BOTS = /* @__PURE__ */ new Set([
-  "dependabot",
-  "renovate",
-  "github-actions",
-  "codecov",
-  "codecov-commenter",
-  "coveralls",
-  "sonarcloud",
-  "sonarqubecloud",
-  "netlify",
-  "vercel",
-  "copilot",
-  "copilot-pull-request-reviewer",
-  "coderabbitai",
-  "sourcery-ai",
-  "deepsource-autofix",
-  "gemini-code-assist",
-  "pre-commit-ci",
-  "allcontributors",
-  "changeset-bot",
-  "linear",
-  "mergify",
-  "kodiakhq",
-  "stale",
-  "welcome",
-  "claude"
-]);
-var CHIT_CHAT_WORDS = new Set(
-  "lgtm sgtm lg looks look good great nice cool neat awesome perfect excellent amazing lovely thanks thank thx ty tyvm cheers kudos you very much so a lot all for this that it to me i ok okay k kk done fixed addressed updated resolved ship merge merging merged approve approved catch agreed agree yes yep yeah sure np no problem will do now again +1 thumbsup tada work job well really just the and as is looking".split(/\s+/)
-);
-function isBot(login, authorType) {
-  if (authorType === "Bot") return true;
-  const l = login.toLowerCase();
-  if (l.endsWith("[bot]")) return true;
-  if (KNOWN_BOTS.has(l)) return true;
-  return /(^bot[-_])|([-_]bot$)/.test(l);
-}
-function cleanBody(body) {
-  return body.replace(/<!--[\s\S]*?-->/g, " ").split(/\r?\n/).filter((line) => !/^\s*>/.test(line)).join("\n").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/<img[^>]*>/gi, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
-}
-function proseOf(body) {
-  return cleanBody(body).replace(/```[\s\S]*?(```|$)/g, " ").replace(/`[^`]*`/g, " code ").replace(/:[a-z0-9_+-]+:/g, " ").replace(/https?:\/\/\S+/g, " link ").replace(/[\p{Extended_Pictographic}\u{FE0F}]/gu, " ").replace(/\s+/g, " ").trim();
-}
-function hasSuggestion(body) {
-  return /```suggestion/.test(body);
-}
-function classifyNoise(c, opts = {}) {
-  const login = (c.author || "").trim();
-  if (!login || login.toLowerCase() === "ghost") return "deleted-user";
-  if (isBot(login, c.authorType)) return "bot";
-  if (login.toLowerCase() === (c.prAuthor || "").toLowerCase()) return "pr-author";
-  if (opts.ignoreAuthors?.some((a) => a.toLowerCase() === login.toLowerCase())) return "ignored-author";
-  if (c.path) {
-    if (opts.exclude?.length && matchAny(c.path, opts.exclude)) return "excluded-path";
-    if (opts.include?.length && !matchAny(c.path, opts.include)) return "excluded-path";
-  }
-  const cleaned = cleanBody(c.body);
-  if (!cleaned) return "empty";
-  if (/^\s*[/@]\S+/.test(cleaned) && cleaned.split(/\s+/).length <= 4) return "command";
-  const suggestion = hasSuggestion(c.body);
-  const prose = proseOf(c.body);
-  const words = prose.toLowerCase().replace(/[^\p{L}\p{N}+\s'-]/gu, " ").split(/\s+/).filter(Boolean);
-  if (!suggestion) {
-    if (words.length === 0) return "empty";
-    if (words.length <= 10 && words.every((w) => CHIT_CHAT_WORDS.has(w.replace(/'/g, "")))) return "chit-chat";
-    if (prose.replace(/\s/g, "").length < 12) return "too-short";
-  }
-  return null;
-}
-function filterComments(comments, opts = {}) {
-  const kept = [];
-  const dropped = {};
-  for (const c of comments) {
-    const reason = classifyNoise(c, opts);
-    if (reason) dropped[reason] = (dropped[reason] ?? 0) + 1;
-    else kept.push(c);
-  }
-  return { kept, dropped };
 }
 
 // src/exec.ts
@@ -557,6 +396,215 @@ async function fetchMergedPrComments(opts) {
 }
 
 // src/learn.ts
+import { readdirSync, rmSync, mkdirSync as mkdirSync2 } from "node:fs";
+import { join as join2 } from "node:path";
+
+// src/glob.ts
+var cache = /* @__PURE__ */ new Map();
+function normalizePath(p) {
+  let out = p.replace(/\\/g, "/");
+  while (out.startsWith("./")) out = out.slice(2);
+  return out.replace(/^\/+/, "");
+}
+function globToRegExp(glob) {
+  const cached = cache.get(glob);
+  if (cached) return cached;
+  let g = normalizePath(glob.trim());
+  if (g === "" || g === "**") g = "**";
+  else if (!g.includes("/")) g = `**/${g}`;
+  else if (g.endsWith("/")) g = `${g}**`;
+  const re = new RegExp(`^${translate(g)}$`);
+  cache.set(glob, re);
+  return re;
+}
+function translate(g) {
+  let out = "";
+  let i = 0;
+  while (i < g.length) {
+    const c = g[i];
+    if (c === "*") {
+      if (g[i + 1] === "*") {
+        const prevSlash = i === 0 || g[i - 1] === "/";
+        const nextSlash = g[i + 2] === "/";
+        if (prevSlash && nextSlash) {
+          out += "(?:.*/)?";
+          i += 3;
+          continue;
+        }
+        out += ".*";
+        i += 2;
+        continue;
+      }
+      out += "[^/]*";
+      i++;
+      continue;
+    }
+    if (c === "?") {
+      out += "[^/]";
+      i++;
+      continue;
+    }
+    if (c === "[") {
+      const close = g.indexOf("]", i + 1);
+      if (close > i + 1) {
+        let body = g.slice(i + 1, close);
+        if (body.startsWith("!")) body = "^" + body.slice(1);
+        out += `[${body.replace(/\\/g, "\\\\")}]`;
+        i = close + 1;
+        continue;
+      }
+    }
+    if (c === "{") {
+      const close = matchingBrace(g, i);
+      if (close > 0) {
+        const parts = splitTopLevel(g.slice(i + 1, close));
+        out += `(?:${parts.map(translate).join("|")})`;
+        i = close + 1;
+        continue;
+      }
+    }
+    out += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    i++;
+  }
+  return out;
+}
+function matchingBrace(s, open) {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    if (s[i] === "{") depth++;
+    else if (s[i] === "}" && --depth === 0) return i;
+  }
+  return -1;
+}
+function splitTopLevel(s) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "{") depth++;
+    else if (s[i] === "}") depth--;
+    else if (s[i] === "," && depth === 0) {
+      parts.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(s.slice(start));
+  return parts;
+}
+function matchAny(path, globs) {
+  const p = normalizePath(path);
+  return globs.some((g) => globToRegExp(g).test(p));
+}
+function extOf(path) {
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot + 1) : "";
+}
+function deriveGlobs(paths2) {
+  const clean = paths2.map(normalizePath).filter(Boolean);
+  if (clean.length === 0) return ["**"];
+  const groups = /* @__PURE__ */ new Map();
+  for (const p of clean) {
+    const key = p.split("/").slice(0, -1).slice(0, 2).join("/");
+    if (!groups.has(key)) groups.set(key, /* @__PURE__ */ new Set());
+    groups.get(key).add(extOf(p));
+  }
+  if (groups.size > 4) {
+    const exts = new Set(clean.map(extOf));
+    if (exts.has("") || exts.size > 3) return ["**"];
+    return [...exts].sort().map((e) => `**/*.${e}`);
+  }
+  const out = [];
+  for (const [dir, exts] of [...groups.entries()].sort()) {
+    const only = exts.size === 1 ? [...exts][0] : "";
+    const tail = only ? `**/*.${only}` : "**";
+    out.push(dir ? `${dir}/${tail}` : tail);
+  }
+  return out;
+}
+
+// src/filter.ts
+var KNOWN_BOTS = /* @__PURE__ */ new Set([
+  "dependabot",
+  "renovate",
+  "github-actions",
+  "codecov",
+  "codecov-commenter",
+  "coveralls",
+  "sonarcloud",
+  "sonarqubecloud",
+  "netlify",
+  "vercel",
+  "copilot",
+  "copilot-pull-request-reviewer",
+  "coderabbitai",
+  "sourcery-ai",
+  "deepsource-autofix",
+  "gemini-code-assist",
+  "pre-commit-ci",
+  "allcontributors",
+  "changeset-bot",
+  "linear",
+  "mergify",
+  "kodiakhq",
+  "stale",
+  "welcome",
+  "claude"
+]);
+var CHIT_CHAT_WORDS = new Set(
+  "lgtm sgtm lg looks look good great nice cool neat awesome perfect excellent amazing lovely thanks thank thx ty tyvm cheers kudos you very much so a lot all for this that it to me i ok okay k kk done fixed addressed updated resolved ship merge merging merged approve approved catch agreed agree yes yep yeah sure np no problem will do now again +1 thumbsup tada work job well really just the and as is looking".split(/\s+/)
+);
+function isBot(login, authorType) {
+  if (authorType === "Bot") return true;
+  const l = login.toLowerCase();
+  if (l.endsWith("[bot]")) return true;
+  if (KNOWN_BOTS.has(l)) return true;
+  return /(^bot[-_])|([-_]bot$)/.test(l);
+}
+function cleanBody(body) {
+  return body.replace(/<!--[\s\S]*?-->/g, " ").split(/\r?\n/).filter((line) => !/^\s*>/.test(line)).join("\n").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/<img[^>]*>/gi, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+}
+function proseOf(body) {
+  return cleanBody(body).replace(/```[\s\S]*?(```|$)/g, " ").replace(/`[^`]*`/g, " code ").replace(/:[a-z0-9_+-]+:/g, " ").replace(/https?:\/\/\S+/g, " link ").replace(/[\p{Extended_Pictographic}\u{FE0F}]/gu, " ").replace(/\s+/g, " ").trim();
+}
+function hasSuggestion(body) {
+  return /```suggestion/.test(body);
+}
+function classifyNoise(c, opts = {}) {
+  const login = (c.author || "").trim();
+  if (!login || login.toLowerCase() === "ghost") return "deleted-user";
+  if (isBot(login, c.authorType)) return "bot";
+  if (login.toLowerCase() === (c.prAuthor || "").toLowerCase()) return "pr-author";
+  if (opts.ignoreAuthors?.some((a) => a.toLowerCase() === login.toLowerCase())) return "ignored-author";
+  if (c.path) {
+    if (opts.exclude?.length && matchAny(c.path, opts.exclude)) return "excluded-path";
+    if (opts.include?.length && !matchAny(c.path, opts.include)) return "excluded-path";
+  }
+  const cleaned = cleanBody(c.body);
+  if (!cleaned) return "empty";
+  if (/^\s*[/@]\S+/.test(cleaned) && cleaned.split(/\s+/).length <= 4) return "command";
+  const suggestion = hasSuggestion(c.body);
+  const prose = proseOf(c.body);
+  const words = prose.toLowerCase().replace(/[^\p{L}\p{N}+\s'-]/gu, " ").split(/\s+/).filter(Boolean);
+  if (!suggestion) {
+    if (words.length === 0) return "empty";
+    if (words.length <= 10 && words.every((w) => CHIT_CHAT_WORDS.has(w.replace(/'/g, "")))) return "chit-chat";
+    if (prose.replace(/\s/g, "").length < 12) return "too-short";
+  }
+  return null;
+}
+function filterComments(comments, opts = {}) {
+  const kept = [];
+  const dropped = {};
+  for (const c of comments) {
+    const reason = classifyNoise(c, opts);
+    if (reason) dropped[reason] = (dropped[reason] ?? 0) + 1;
+    else kept.push(c);
+  }
+  return { kept, dropped };
+}
+
+// src/learn.ts
 async function runFetch(args) {
   await ensureGh();
   const root = await gitRoot(args.cwd);
@@ -658,6 +706,273 @@ function writeBatches(p, pending, size) {
   });
   return files;
 }
+function listBatches(p) {
+  try {
+    return readdirSync(p.batches).filter((f) => f.endsWith(".md")).sort().map((f) => join2(p.batches, f));
+  } catch {
+    return [];
+  }
+}
+
+// src/merge.ts
+var HALF_LIFE_DAYS = 180;
+var DUPLICATE_TITLE_SIMILARITY = 0.6;
+function slugify(s) {
+  return s.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/, "") || "rule";
+}
+var STOP = new Set("a an the of to in on for with and or use using always never do dont don't not be is are should must prefer avoid".split(" "));
+function tokens(s) {
+  return new Set(
+    s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w && !STOP.has(w)).map((w) => w.length > 4 && w.endsWith("ies") ? w.slice(0, -3) + "y" : w.length > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w)
+  );
+}
+function titleSimilarity(a, b) {
+  const ta = tokens(a);
+  const tb = tokens(b);
+  if (!ta.size || !tb.size) return 0;
+  let inter = 0;
+  for (const t of ta) if (tb.has(t)) inter++;
+  return inter / (ta.size + tb.size - inter);
+}
+function validateClusterFile(data, source = "clusters") {
+  const fail = (msg) => {
+    throw new GhostError("bad-clusters", `${source}: ${msg}`, 'Expected {"ops":[{"op":"create"|"update","id":"kebab-id","commentIds":["c_1"],...}]}');
+  };
+  if (!data || typeof data !== "object" || !Array.isArray(data.ops)) fail('missing "ops" array');
+  const ops = data.ops;
+  ops.forEach((op, i) => {
+    const at = `ops[${i}]`;
+    if (op.op !== "create" && op.op !== "update") fail(`${at}.op must be "create" or "update"`);
+    if (typeof op.id !== "string" || !op.id.trim()) fail(`${at}.id must be a non-empty string`);
+    if (!Array.isArray(op.commentIds) || op.commentIds.some((c) => typeof c !== "string")) fail(`${at}.commentIds must be an array of strings`);
+    if (op.op === "create" && (typeof op.title !== "string" || typeof op.description !== "string")) {
+      fail(`${at}: "create" needs "title" and "description"`);
+    }
+    if (op.globs !== void 0 && (!Array.isArray(op.globs) || op.globs.some((g) => typeof g !== "string"))) fail(`${at}.globs must be an array of strings`);
+    if (op.code !== void 0 && (typeof op.code !== "object" || op.code === null)) fail(`${at}.code must be an object {bad, good}`);
+  });
+  return { ops };
+}
+function evidenceOf(c) {
+  const ref = { id: c.id, pr: c.pr, reviewer: c.author, date: c.createdAt.slice(0, 10) };
+  if (c.path) ref.path = c.path;
+  return ref;
+}
+function uniqueId(base, taken) {
+  let id = slugify(base);
+  for (let n = 2; taken.has(id); n++) id = `${slugify(base)}-${n}`;
+  return id;
+}
+function cleanGlobs(globs) {
+  return [...new Set((globs ?? []).map((g) => normalizePath(g.trim())).filter(Boolean))];
+}
+function cleanCode(code) {
+  if (!code) return void 0;
+  const out = {};
+  if (typeof code.bad === "string" && code.bad.trim()) out.bad = code.bad.trim();
+  if (typeof code.good === "string" && code.good.trim()) out.good = code.good.trim();
+  return out.bad || out.good ? out : void 0;
+}
+function applyOps(file, ops, ctx) {
+  const report = { created: [], updated: [], dedupedIntoExisting: [], unknownCommentIds: [], skipped: [] };
+  const rules = file.rules.map((r) => ({ ...r, evidence: [...r.evidence], globs: [...r.globs] }));
+  const byId = new Map(rules.map((r) => [r.id, r]));
+  for (const op of ops) {
+    const evidence = [];
+    for (const cid of op.commentIds) {
+      const c = ctx.comments.get(cid);
+      if (c) evidence.push(evidenceOf(c));
+      else report.unknownCommentIds.push(cid);
+    }
+    if (!evidence.length) {
+      report.skipped.push({ id: op.id, reason: "no known comment ids" });
+      continue;
+    }
+    let target = byId.get(op.id) ?? byId.get(slugify(op.id));
+    if (!target && op.title) {
+      let best = null;
+      for (const r of rules) {
+        const score = titleSimilarity(op.title, r.title);
+        if (score >= DUPLICATE_TITLE_SIMILARITY && (!best || score > best.score)) best = { rule: r, score };
+      }
+      if (best) {
+        target = best.rule;
+        report.dedupedIntoExisting.push({ proposed: op.id, into: best.rule.id });
+      }
+    }
+    if (target) {
+      const have = new Set(target.evidence.map((e) => e.id));
+      for (const e of evidence) if (!have.has(e.id)) target.evidence.push(e);
+      target.globs = [.../* @__PURE__ */ new Set([...target.globs, ...cleanGlobs(op.globs)])];
+      if (op.description?.trim()) target.description = op.description.trim();
+      const code2 = cleanCode(op.code);
+      if (code2 && !target.code) target.code = code2;
+      if (!report.updated.includes(target.id)) report.updated.push(target.id);
+      continue;
+    }
+    if (!op.title || !op.description) {
+      report.skipped.push({ id: op.id, reason: `"update" for unknown rule and no title/description to create it` });
+      continue;
+    }
+    const rule = {
+      id: uniqueId(op.id, new Set(byId.keys())),
+      title: op.title.trim(),
+      description: op.description.trim(),
+      globs: cleanGlobs(op.globs),
+      weight: 0,
+      occurrences: 0,
+      reviewers: [],
+      firstSeen: "",
+      lastSeen: "",
+      examples: [],
+      evidence: dedupeEvidence(evidence),
+      status: "candidate"
+    };
+    const code = cleanCode(op.code);
+    if (code) rule.code = code;
+    rules.push(rule);
+    byId.set(rule.id, rule);
+    report.created.push(rule.id);
+  }
+  const recomputed = rules.map((r) => recompute(r, ctx));
+  return { file: { ...file, rules: sortRules(recomputed), generatedAt: ctx.now.toISOString() }, report };
+}
+function dedupeEvidence(evidence) {
+  const seen = /* @__PURE__ */ new Map();
+  for (const e of evidence) if (!seen.has(e.id)) seen.set(e.id, e);
+  return [...seen.values()];
+}
+function computeWeight(evidence, now) {
+  const reviewers = new Set(evidence.map((e) => e.reviewer.toLowerCase())).size;
+  let recency = 0;
+  for (const e of evidence) {
+    const ageDays = Math.max(0, (now.getTime() - Date.parse(e.date)) / 864e5);
+    recency += Math.pow(0.5, ageDays / HALF_LIFE_DAYS);
+  }
+  return Math.round(recency * (1 + 0.5 * Math.max(0, reviewers - 1)) * 100) / 100;
+}
+function quoteOf(body) {
+  const prose = cleanBody(body).replace(/```[\s\S]*?(```|$)/g, " ").replace(/\s+/g, " ").trim();
+  if (prose.length <= 200) return prose;
+  const cut = prose.slice(0, 200);
+  const sentenceEnd = cut.search(/[.!?](?=\s)[^.!?]*$/);
+  return (sentenceEnd > 80 ? cut.slice(0, sentenceEnd + 1) : cut.replace(/\s+\S*$/, "")) + "\u2026";
+}
+function pickExamples(evidence, comments, fallback) {
+  const available = evidence.map((e) => comments.get(e.id)).filter((c) => Boolean(c));
+  if (!available.length) return fallback;
+  available.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || quoteOf(b.body).length - quoteOf(a.body).length);
+  const out = [];
+  const prs = /* @__PURE__ */ new Set();
+  for (const c of available) {
+    if (prs.has(c.pr)) continue;
+    const quote = quoteOf(c.body);
+    if (quote.length < 15) continue;
+    prs.add(c.pr);
+    out.push({ pr: c.pr, url: c.url, reviewer: c.author, quote });
+    if (out.length === 3) break;
+  }
+  return out.length ? out : fallback;
+}
+function recompute(rule, ctx) {
+  const evidence = dedupeEvidence(rule.evidence).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+  const counts = /* @__PURE__ */ new Map();
+  for (const e of evidence) counts.set(e.reviewer, (counts.get(e.reviewer) ?? 0) + 1);
+  const reviewers = [...counts.entries()].map(([login, count]) => ({ login, count })).sort((a, b) => b.count - a.count || a.login.localeCompare(b.login));
+  const globs = rule.globs.length ? rule.globs : deriveGlobs(evidence.map((e) => e.path ?? "").filter(Boolean));
+  const distinctPrs = new Set(evidence.map((e) => e.pr)).size;
+  const status = rule.status === "muted" ? "muted" : distinctPrs >= ctx.minOccurrences ? "active" : "candidate";
+  const out = {
+    ...rule,
+    globs,
+    evidence,
+    occurrences: evidence.length,
+    reviewers,
+    firstSeen: evidence[0]?.date ?? "",
+    lastSeen: evidence[evidence.length - 1]?.date ?? "",
+    weight: computeWeight(evidence, ctx.now),
+    examples: pickExamples(evidence, ctx.comments, rule.examples),
+    status
+  };
+  return out;
+}
+var STATUS_ORDER = { active: 0, candidate: 1, muted: 2 };
+function sortRules(rules) {
+  return [...rules].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || b.weight - a.weight || a.id.localeCompare(b.id));
+}
+function batchCommentIds(batchText) {
+  return [...batchText.matchAll(/^\[([cr]_\d+)\]/gm)].map((m) => m[1]);
+}
+function rulesIndex(file) {
+  const rules = (file?.rules ?? []).filter((r) => r.status !== "muted");
+  if (!rules.length) return "(no rules yet: every theme will be a new rule)";
+  return rules.map((r) => `- ${r.id} | ${r.title} | ${r.globs.join(", ")} | ${r.occurrences}x${r.status === "candidate" ? " (candidate)" : ""}`).join("\n");
+}
+
+// src/render.ts
+function fence(code, lang = "") {
+  const ticks = code.includes("```") ? "````" : "```";
+  return `${ticks}${lang}
+${code}
+${ticks}`;
+}
+function langOf(globs) {
+  const m = globs.join(" ").match(/\*\.(\w+)/);
+  const ext = m?.[1] ?? "";
+  const map = { ts: "ts", tsx: "tsx", js: "js", jsx: "jsx", py: "python", go: "go", rs: "rust", rb: "ruby", java: "java", kt: "kotlin", cs: "csharp", php: "php", swift: "swift", md: "markdown" };
+  return map[ext] ?? "";
+}
+function reviewerList(rule, max = 3) {
+  const shown = rule.reviewers.slice(0, max).map((r) => `@${r.login} (${r.count})`);
+  const rest = rule.reviewers.length - shown.length;
+  return shown.join(", ") + (rest > 0 ? ` +${rest} more` : "");
+}
+function renderRule(rule, index) {
+  const lines = [
+    `### ${index}. ${rule.title}`,
+    "",
+    `\`${rule.id}\` \xB7 weight **${rule.weight}** \xB7 ${rule.occurrences} comments \xB7 ${reviewerList(rule)} \xB7 ${rule.firstSeen} \u2192 ${rule.lastSeen}`,
+    "",
+    `**Applies to:** ${rule.globs.map((g) => `\`${g}\``).join(", ")}`,
+    "",
+    rule.description
+  ];
+  if (rule.code?.bad || rule.code?.good) {
+    const lang = langOf(rule.globs);
+    if (rule.code.bad) lines.push("", "Avoid:", "", fence(rule.code.bad, lang));
+    if (rule.code.good) lines.push("", "Prefer:", "", fence(rule.code.good, lang));
+  }
+  if (rule.examples.length) {
+    lines.push("", "Evidence:");
+    for (const ex of rule.examples) lines.push(`- [PR #${ex.pr}](${ex.url}) @${ex.reviewer}: "${ex.quote.replace(/\n/g, " ")}"`);
+  }
+  return lines.join("\n");
+}
+function renderRulesMd(file) {
+  const active = file.rules.filter((r) => r.status === "active");
+  const candidates = file.rules.filter((r) => r.status === "candidate");
+  const muted = file.rules.filter((r) => r.status === "muted");
+  const out = [
+    `# Team review rules: ${file.repo}`,
+    "",
+    `> Learned by [ghost-reviewer](https://github.com/OWNER/ghost-reviewer) from ${file.source.prsScanned} merged PRs and ${file.source.commentsKept} human review comments. Generated ${file.generatedAt.slice(0, 10)}. Edit \`rules.json\` (or set \`"status": "muted"\`) to adjust; re-run \`/ghost:learn\` to update.`,
+    "",
+    `**${active.length} active rule${active.length === 1 ? "" : "s"}**, ranked by weight (recent comments from more reviewers count more).`,
+    ""
+  ];
+  active.forEach((r, i) => out.push(renderRule(r, i + 1), ""));
+  if (candidates.length) {
+    out.push(`## Candidates (${candidates.length})`, "", "Themes seen in a single PR so far. They become active when reviewers raise them in another PR.", "");
+    for (const r of candidates) out.push(`- \`${r.id}\`: ${r.title} (${r.globs.join(", ")})`);
+    out.push("");
+  }
+  if (muted.length) {
+    out.push(`## Muted (${muted.length})`, "");
+    for (const r of muted) out.push(`- \`${r.id}\`: ${r.title}`);
+    out.push("");
+  }
+  return out.join("\n");
+}
 
 // src/cli.ts
 function parseArgs(argv) {
@@ -701,8 +1016,83 @@ Usage: ghost <command> [options]
 Commands:
   fetch [--prs N] [--full] [--repo owner/name]
         Download review comments of merged PRs, filter noise, write batches for clustering.
+  merge <clusters.json> [--batch <batch.md>]
+        Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
+  rules [--index]
+        Print rules.md, or a compact index of existing rules.
+  render
+        Re-render rules.md from rules.json (after manual edits).
+  mute <rule-id> | unmute <rule-id>
+        Silence a rule without deleting it (survives re-learning).
 `;
+async function repoPaths() {
+  return paths(await gitRoot(process.cwd()));
+}
+function saveRules(p, file) {
+  writeJson(p.rulesJson, file);
+  writeText(p.rulesMd, renderRulesMd(file));
+}
 var commands = {
+  async merge(args) {
+    const file = args._[0];
+    if (!file) throw new GhostError("usage", "Usage: ghost merge <clusters.json> [--batch <batch.md>]");
+    const p = await repoPaths();
+    const cfg = loadConfig(p);
+    let raw;
+    try {
+      raw = JSON.parse(readFileSync2(file, "utf8"));
+    } catch (e) {
+      throw new GhostError("bad-clusters", `Cannot read ${file}: ${e.message}`, "Write valid JSON and retry.");
+    }
+    const clusters = validateClusterFile(raw, file);
+    const comments = new Map(loadComments(p).map((c) => [c.id, c]));
+    const state = loadState(p, "");
+    const current = loadRules(p) ?? emptyRules(state.repo);
+    const { file: next, report } = applyOps(current, clusters.ops, { comments, now: /* @__PURE__ */ new Date(), minOccurrences: cfg.minOccurrences });
+    next.repo = state.repo || next.repo;
+    next.source = { prsScanned: state.processedPrs.length, commentsKept: comments.size, lastMergedAt: state.lastMergedAt };
+    saveRules(p, next);
+    const batch = strFlag(args.flags, "batch");
+    const consumed = new Set(batch && existsSync2(batch) ? batchCommentIds(readFileSync2(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds));
+    const pending = readJsonl(p.pending).filter((c) => !consumed.has(c.id));
+    writeJsonl(p.pending, pending);
+    if (batch && existsSync2(batch)) rmSync2(batch);
+    process.stdout.write(
+      JSON.stringify(
+        {
+          ...report,
+          rules: { active: next.rules.filter((r) => r.status === "active").length, candidates: next.rules.filter((r) => r.status === "candidate").length },
+          pendingComments: pending.length,
+          remainingBatches: listBatches(p).length
+        },
+        null,
+        2
+      ) + "\n"
+    );
+  },
+  async rules(args) {
+    const p = await repoPaths();
+    const file = loadRules(p);
+    if (args.flags.index) {
+      process.stdout.write(rulesIndex(file) + "\n");
+      return;
+    }
+    if (!file) throw new GhostError("no-rules", "No rules yet.", "Run /ghost:learn first.");
+    process.stdout.write(renderRulesMd(file));
+  },
+  async render() {
+    const p = await repoPaths();
+    const file = requireRules(p);
+    saveRules(p, file);
+    process.stdout.write(`wrote ${p.rulesMd}
+`);
+  },
+  async mute(args) {
+    await setStatus(args, "muted");
+  },
+  async unmute(args) {
+    await setStatus(args, "active");
+  },
   async fetch(args) {
     const summary = await runFetch({
       cwd: process.cwd(),
@@ -713,6 +1103,21 @@ var commands = {
     process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
   }
 };
+async function setStatus(args, status) {
+  const id = args._[0];
+  if (!id) throw new GhostError("usage", `Usage: ghost ${status === "muted" ? "mute" : "unmute"} <rule-id>`);
+  const p = await repoPaths();
+  const file = requireRules(p);
+  const rule = file.rules.find((r) => r.id === id);
+  if (!rule) throw new GhostError("unknown-rule", `No rule with id "${id}".`, "Run `ghost rules --index` to list ids.");
+  const cfg = loadConfig(p);
+  rule.status = status;
+  const comments = new Map(loadComments(p).map((c) => [c.id, c]));
+  file.rules = sortRules(file.rules.map((r) => r.id === id ? recompute(r, { comments, now: /* @__PURE__ */ new Date(), minOccurrences: cfg.minOccurrences }) : r));
+  saveRules(p, file);
+  process.stdout.write(`${id}: ${file.rules.find((r) => r.id === id).status}
+`);
+}
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._.shift();
