@@ -67,6 +67,17 @@ You need [Claude Code](https://claude.com/claude-code), [`gh`](https://cli.githu
 Commit `.claude/ghost/rules.json` and `rules.md`: now everyone on the team (and every Claude session) gets the
 same rules. Re-run `/ghost:learn` every few weeks; it only processes new PRs.
 
+**Without Claude Code** (scripts, CI, other editors), the deterministic CLI is on npm:
+
+```
+npx ghost-reviewer doctor
+npx ghost-reviewer diff --base main   # changed lines + the learned rules that apply to them
+npx ghost-reviewer stats
+```
+
+Learning new rules needs the `/ghost:learn` skill (Claude does the clustering); everything that reads
+`.claude/ghost/rules.json` works standalone.
+
 ## Example: `/ghost:stats` on a real project
 
 Real output for [encode/httpx](https://github.com/encode/httpx): the last 200 merged PRs, 430 review comments in, 284 kept after noise filtering, 9 recurring rules.

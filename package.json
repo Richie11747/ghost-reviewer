@@ -3,8 +3,35 @@
   "version": "0.2.0",
   "description": "Learn your team's unwritten code review rules from GitHub PR history and enforce them in Claude Code before you push.",
   "type": "module",
-  "private": true,
   "license": "MIT",
+  "author": "Richie11747",
+  "homepage": "https://github.com/Richie11747/ghost-reviewer#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Richie11747/ghost-reviewer.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Richie11747/ghost-reviewer/issues"
+  },
+  "keywords": [
+    "claude-code",
+    "claude-code-plugin",
+    "code-review",
+    "github",
+    "pull-requests",
+    "conventions",
+    "team-rules"
+  ],
+  "bin": {
+    "ghost-reviewer": "dist/cli.mjs"
+  },
+  "files": [
+    "dist/",
+    "skills/",
+    "hooks/",
+    ".claude-plugin/",
+    "examples/"
+  ],
   "engines": {
     "node": ">=18"
   },
@@ -12,7 +39,8 @@
     "build": "esbuild src/cli.ts src/hook.ts --bundle --platform=node --format=esm --target=node18 --outdir=dist --out-extension:.js=.mjs --legal-comments=none",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\"",
-    "check": "npm run typecheck && npm test && npm run build"
+    "check": "npm run typecheck && npm test && npm run build",
+    "prepublishOnly": "npm run check"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
