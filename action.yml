@@ -1,16 +1,16 @@
 name: ghost-reviewer check
-description: Check what a pull request adds against your team's rules learned by ghost-reviewer (.claude/ghost/rules.json). Deterministic, no AI, no network.
+description: "Check what a pull request adds against your team's rules learned by ghost-reviewer (.claude/ghost/rules.json). Deterministic, no AI, no network."
 author: Richie11747
 branding:
   icon: eye
   color: purple
 inputs:
   base:
-    description: Ref to compare against. Default: the pull request's base branch (or the pushed range on push events).
+    description: "Ref to compare against. Default: the pull request's base branch (or the pushed range on push events)."
     required: false
     default: ""
   fail-on:
-    description: Fail the job on "error" (enforced rules, default), "warning" (any rule) or "never".
+    description: "Fail the job on 'error' (enforced rules, default), 'warning' (any rule) or 'never'."
     required: false
     default: error
 runs:
