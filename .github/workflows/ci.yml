@@ -53,3 +53,13 @@ jobs:
         run: |
           out=$(echo '{"session_id":"ci","hook_event_name":"PreToolUse","tool_name":"Edit","cwd":"'"$PWD"'","tool_input":{"file_path":"'"$PWD"'/src/cli.ts"}}' | node dist/hook.mjs)
           test -z "$out" || (echo "::error::unexpected hook output: $out" && exit 1)
+
+  # Dogfood the published GitHub Action (action.yml) against this repository.
+  action:
+    name: action (uses ./)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: ./
