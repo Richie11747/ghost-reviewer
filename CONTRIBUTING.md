@@ -9,7 +9,7 @@ skills and one hook. Contributions that keep it fast, dependency-free and trustw
 git clone https://github.com/Richie11747/ghost-reviewer
 cd ghost-reviewer
 npm install          # dev dependencies only: typescript, esbuild, @types/node
-npm run check        # typecheck + tests + build
+npm run check        # typecheck + build + tests
 ```
 
 Requirements for development: Node.js ≥ 22.18 (tests run TypeScript directly via Node's type stripping).

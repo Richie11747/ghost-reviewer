@@ -395,7 +395,7 @@ and lets us ship a single bundled file with zero runtime dependencies.
 Issues and PRs welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Quick start:
 
 ```bash
-npm install && npm run check        # typecheck + tests + build
+npm install && npm run check        # typecheck + build + tests
 claude --plugin-dir .               # try your local copy
 ```
 

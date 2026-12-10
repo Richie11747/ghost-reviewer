@@ -2585,7 +2585,7 @@ var commands = {
     } else if (args.flags.staged) mode = { kind: "staged" };
     else mode = { kind: "working", base: strFlag(args.flags, "base") ?? null };
     const result = await runCheck(process.cwd(), mode);
-    const format = strFlag(args.flags, "format") ?? (process.env.GITHUB_ACTIONS === "true" ? "github" : "text");
+    const format = strFlag(args.flags, "format") ?? (process.env.GITHUB_ACTIONS === "true" && mode.kind !== "pre-push" ? "github" : "text");
     const failOn = strFlag(args.flags, "fail-on") ?? result.failOn;
     if (!["error", "warning", "never"].includes(failOn)) throw new GhostError("bad-flag", `--fail-on must be error, warning or never.`);
     const { violations, summary, what } = result;
