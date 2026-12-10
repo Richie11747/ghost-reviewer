@@ -5,6 +5,7 @@
 **Your senior reviewers' feedback, applied before you push.**<br>
 A Claude Code plugin that learns your team's unwritten code review rules from GitHub PR history, with receipts, and makes Claude follow them.
 
+[![ci](https://github.com/Richie11747/ghost-reviewer/actions/workflows/ci.yml/badge.svg)](https://github.com/Richie11747/ghost-reviewer/actions/workflows/ci.yml)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen)
 ![runs locally](https://img.shields.io/badge/runs-100%25%20locally-purple)

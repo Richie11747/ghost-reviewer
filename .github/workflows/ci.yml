@@ -1,0 +1,55 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: dist/ is up to date
+        shell: bash
+        run: git diff --exit-code -- dist/ || (echo "::error::dist/ is stale. Run npm run build and commit dist/." && exit 1)
+
+  # The plugin ships the prebuilt dist/ and promises Node >= 18 at runtime.
+  runtime:
+    name: runtime (node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 20, 22]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: CLI starts
+        run: node dist/cli.mjs --help
+      - name: Edit hook stays silent when no rules exist
+        run: |
+          out=$(echo '{"session_id":"ci","hook_event_name":"PreToolUse","tool_name":"Edit","cwd":"'"$PWD"'","tool_input":{"file_path":"'"$PWD"'/src/cli.ts"}}' | node dist/hook.mjs)
+          test -z "$out" || (echo "::error::unexpected hook output: $out" && exit 1)
