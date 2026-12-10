@@ -1,0 +1,211 @@
+{
+  "version": 1,
+  "repo": "ghost",
+  "generatedAt": "2026-12-10T20:31:26.117Z",
+  "source": {
+    "prsScanned": 0,
+    "commentsKept": 0,
+    "lastMergedAt": null,
+    "filesScanned": 34
+  },
+  "rules": [
+    {
+      "id": "node-prefixed-builtins",
+      "title": "Import Node built-ins with the node: prefix",
+      "description": "Every built-in module is imported as node:fs, node:path, node:child_process... never the bare name.",
+      "globs": [
+        "src/**/*.ts",
+        "test/**/*.ts"
+      ],
+      "weight": 1.25,
+      "occurrences": 0,
+      "reviewers": [],
+      "firstSeen": "",
+      "lastSeen": "",
+      "examples": [],
+      "evidence": [],
+      "status": "active",
+      "codeEvidence": [
+        {
+          "path": "src/cli.ts",
+          "line": 2,
+          "snippet": "import { existsSync, readFileSync, rmSync } from \"node:fs\";"
+        },
+        {
+          "path": "src/diff.ts",
+          "line": 1,
+          "snippet": "import { readFileSync, statSync } from \"node:fs\";"
+        },
+        {
+          "path": "src/exec.ts",
+          "line": 1,
+          "snippet": "import { spawn } from \"node:child_process\";"
+        },
+        {
+          "path": "src/store.ts",
+          "line": 1,
+          "snippet": "import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from \"node:fs\";"
+        },
+        {
+          "path": "test/enforce.test.ts",
+          "line": 3,
+          "snippet": "import { execFileSync } from \"node:child_process\";"
+        }
+      ],
+      "check": {
+        "severity": "error",
+        "forbid": "from [\"'](fs|fs/promises|path|os|child_process|url|util|crypto|stream|events|assert|readline)[\"']",
+        "message": "Use the node: prefix, e.g. from \"node:fs\".",
+        "measured": {
+          "files": 32,
+          "conforming": 32,
+          "at": "2026-12-10"
+        }
+      }
+    },
+    {
+      "id": "throw-ghost-error",
+      "title": "Throw GhostError, not Error",
+      "description": "User-facing failures are thrown as GhostError(message, hint) from src/types.ts so the CLI prints a clean message with a fix hint and exits 2. Plain Error is never thrown in src.",
+      "globs": [
+        "src/**/*.ts"
+      ],
+      "weight": 1.25,
+      "occurrences": 0,
+      "reviewers": [],
+      "firstSeen": "",
+      "lastSeen": "",
+      "examples": [],
+      "evidence": [],
+      "status": "active",
+      "codeEvidence": [
+        {
+          "path": "src/cli.ts",
+          "line": 72,
+          "snippet": "if (!Number.isFinite(n) || n <= 0) throw new GhostError(\"bad-flag\", `--${name} must be a positive integer, got \"${String(v)}\".`);"
+        },
+        {
+          "path": "src/enforce.ts",
+          "line": 78,
+          "snippet": "if (top.code !== 0) throw new GhostError(\"not-a-repo\", \"Not inside a git repository.\", \"Run ghost-reviewer from your project folder.\");"
+        },
+        {
+          "path": "src/merge.ts",
+          "line": 91,
+          "snippet": "throw new GhostError("
+        },
+        {
+          "path": "src/scan.ts",
+          "line": 204,
+          "snippet": "if (ls.code !== 0) throw new GhostError(\"git-ls-files\", \"Could not list the repository's files.\", ls.stderr.trim());"
+        },
+        {
+          "path": "src/store.ts",
+          "line": 33,
+          "snippet": "throw new GhostError(\"bad-json\", `Could not parse ${file}: ${(e as Error).message}`, \"Fix or delete the file and retry.\");"
+        }
+      ],
+      "check": {
+        "severity": "error",
+        "forbid": "\\bthrow new Error\\(",
+        "message": "Throw GhostError(message, hint) instead, so users get a hint and exit code 2.",
+        "measured": {
+          "files": 20,
+          "conforming": 20,
+          "at": "2026-12-10"
+        }
+      }
+    },
+    {
+      "id": "tests-use-strict-assert",
+      "title": "Tests use node:test with node:assert/strict",
+      "description": "Every test file imports test from node:test and assert from node:assert/strict; no test framework dependency.",
+      "globs": [
+        "test/**/*.test.ts"
+      ],
+      "weight": 1,
+      "occurrences": 0,
+      "reviewers": [],
+      "firstSeen": "",
+      "lastSeen": "",
+      "examples": [],
+      "evidence": [],
+      "status": "active",
+      "codeEvidence": [
+        {
+          "path": "test/hook.test.ts",
+          "line": 2,
+          "snippet": "import assert from \"node:assert/strict\";"
+        },
+        {
+          "path": "test/check.test.ts",
+          "line": 2,
+          "snippet": "import assert from \"node:assert/strict\";"
+        },
+        {
+          "path": "test/merge.test.ts",
+          "line": 2,
+          "snippet": "import assert from \"node:assert/strict\";"
+        },
+        {
+          "path": "test/scan.test.ts",
+          "line": 2,
+          "snippet": "import assert from \"node:assert/strict\";"
+        }
+      ],
+      "check": {
+        "severity": "error",
+        "require": "^import assert from \"node:assert/strict\";$",
+        "message": "Import assert from \"node:assert/strict\" (and test from \"node:test\").",
+        "measured": {
+          "files": 12,
+          "conforming": 12,
+          "at": "2026-12-10"
+        }
+      }
+    },
+    {
+      "id": "no-console-in-src",
+      "title": "No console.* in library code",
+      "description": "Output goes through process.stdout.write / process.stderr.write (or log() from github.ts) so stdout stays machine-readable JSON and hooks stay quiet.",
+      "globs": [
+        "src/**/*.ts"
+      ],
+      "weight": 0.75,
+      "occurrences": 0,
+      "reviewers": [],
+      "firstSeen": "",
+      "lastSeen": "",
+      "examples": [],
+      "evidence": [],
+      "status": "active",
+      "codeEvidence": [
+        {
+          "path": "src/cli.ts",
+          "line": 175,
+          "snippet": "process.stdout.write("
+        },
+        {
+          "path": "src/github.ts",
+          "line": 6,
+          "snippet": "export const log = (msg: string) => process.stderr.write(`ghost: ${msg}\\n`);"
+        },
+        {
+          "path": "src/hook.ts",
+          "line": 254,
+          "snippet": "if (out) process.stdout.write(out);"
+        }
+      ],
+      "check": {
+        "severity": "error",
+        "forbid": "\\bconsole\\.(log|info|debug|warn|error)\\(",
+        "message": "Write to process.stderr (or use log() from src/github.ts); stdout is reserved for command output.",
+        "measured": {
+          "files": 20,
+          "conforming": 20,
+          "at": "2026-12-10"
+        }
+      }
+    }
+  ]
+}
