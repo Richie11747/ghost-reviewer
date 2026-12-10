@@ -3,7 +3,7 @@
 # 👻 ghost-reviewer
 
 **Your senior reviewers' feedback, applied before you push.**<br>
-A Claude Code plugin that learns your team's unwritten code review rules from GitHub PR history, with receipts, and makes Claude follow them.
+A Claude Code plugin that learns your team's unwritten rules from GitHub PR reviews and from the code itself, with receipts, and makes Claude follow them.
 
 [![ci](https://github.com/Richie11747/ghost-reviewer/actions/workflows/ci.yml/badge.svg)](https://github.com/Richie11747/ghost-reviewer/actions/workflows/ci.yml)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -28,6 +28,7 @@ evidence-backed rules (*"raised 14× by @martin and @eva in 11 PRs"*), and puts 
 | | |
 |---|---|
 | 🧠 **`/ghost:learn`** | Mines review comments from the last N merged PRs, filters the noise, and has Claude group them into ranked rules → `.claude/ghost/rules.md` + `rules.json` |
+| 🧬 **`/ghost:learn --from-code`** | Reads a stratified sample of your source files and learns the conventions the code already follows (your helpers, error handling, layering, test style), each backed by `file:line` evidence. Works offline, no PR history needed. `--all` does both |
 | 🔍 **`/ghost:review`** | Checks your diff (vs. base branch, or staged) against the rules for the files you touched: `file:line`, rule, why, fix. Optionally *in the voice of* a specific reviewer |
 | ✍️ **Edit hook** | When Claude is about to edit a file, the ≤5 most important rules for that path are slipped into its context. No network, ~90 ms |
 | 👀 **`/ghost:review --pr 123`** | Same check on a teammate's open pull request, downloaded with `gh`: review it against the team's rules before you approve |
@@ -51,7 +52,9 @@ You need [Claude Code](https://claude.com/claude-code), [`gh`](https://cli.githu
 **2. Learn** your team's rules, in any repository hosted on GitHub:
 
 ```
-/ghost:learn
+/ghost:learn                 # from PR review history
+/ghost:learn --from-code     # from the code itself (any git repo, offline)
+/ghost:learn --all           # both
 ```
 
 **3. Look**, then **use**:
@@ -73,6 +76,7 @@ same rules. Re-run `/ghost:learn` every few weeks; it only processes new PRs.
 npx ghost-reviewer doctor
 npx ghost-reviewer diff --base main   # changed lines + the learned rules that apply to them
 npx ghost-reviewer stats
+npx ghost-reviewer scan --only 'src/**'   # prepare code batches for learning
 ```
 
 Learning new rules needs the `/ghost:learn` skill (Claude does the clustering); everything that reads
@@ -208,6 +212,10 @@ And `/ghost:review --as lovelydinosaur` on a branch that imports a private modul
 - **Incremental.** Re-runs fetch only PRs merged since the last run and update existing rules instead of
   creating duplicates (same id or near-identical title → merged).
 - **Never in the way.** The hook reads one JSON file, and on any error it does nothing.
+- **The code counts too.** `--from-code` reads a stratified sample of tracked, hand-written source files
+  (skipping vendored, generated, minified and build output, and whatever your linter/formatter configs already
+  enforce). A convention becomes active once Claude cites it in ≥ 3 distinct files; every `file:line` is
+  verified against what the scan actually read, and adds weight (0.25 per file, up to 20 files).
 
 ### `rules.json`
 
@@ -229,6 +237,7 @@ And `/ghost:review --as lovelydinosaur` on a branch that imports a private modul
                      "quote": "Please parse this with the model instead of indexing the dict." }],
       "code": { "bad": "user = body[\"user\"]", "good": "user = UserIn.model_validate(body)" },
       "evidence": [{ "id": "c_1", "pr": 412, "reviewer": "martin", "date": "2026-11-20", "path": "src/api/users.py" }],
+      "codeEvidence": [{ "path": "src/api/orders.py", "line": 18, "snippet": "order = OrderIn.model_validate(body)" }],
       "status": "active"           // active | candidate | muted
     }
   ]
@@ -251,7 +260,9 @@ Optional `.claude/ghost/config.json`:
   "ignoreAuthors": ["release-manager"],
   "include": [],
   "exclude": ["**/package-lock.json", "**/dist/**"],
-  "batchSize": 120
+  "batchSize": 120,
+  "minCodeFiles": 3,
+  "scanMaxFiles": 300
 }
 ```
 
@@ -264,8 +275,11 @@ Optional `.claude/ghost/config.json`:
 | `ignoreAuthors` | `[]` | Reviewers to ignore, on top of bots and PR authors |
 | `include` / `exclude` | lockfiles, dist, vendor | Only learn from comments on matching paths |
 | `batchSize` | `120` | Comments per clustering batch |
+| `minCodeFiles` | `3` | Distinct files a convention learned from code needs before it becomes active |
+| `scanMaxFiles` | `300` | Source files `--from-code` reads (a stratified sample when the repo is bigger) |
+| `scanLinesPerFile` | `150` | Lines shown per file to Claude |
 
-Command flags: `/ghost:learn [--prs N] [--full] [--repo owner/name]` ·
+Command flags: `/ghost:learn [--prs N] [--full] [--repo owner/name]` · `/ghost:learn --from-code [--max-files N] [--only 'src/**']` · `/ghost:learn --all` ·
 `/ghost:review [--staged] [--base <branch>] [--pr <number>] [--as <login>]` · `/ghost:doctor` · `/ghost:stats [--top N] [--out file.md]`.
 
 ## Privacy
@@ -277,6 +291,7 @@ Command flags: `/ghost:learn [--prs N] [--full] [--repo owner/name]` ·
 - **Raw comments never get committed.** They live in `.claude/ghost/cache/`, which is git-ignored
   automatically. `rules.json` keeps only short quotes, comment ids and links.
 - The edit hook only reads a local file. No network, no model call.
+- `--from-code` reads files on your disk only; excerpts go to Claude inside your session like any file Claude reads.
 
 ## FAQ
 
@@ -291,8 +306,9 @@ comments: a few hundred comments is a few minutes of Claude time. Later runs onl
 No: 200 PRs cost ~20 GraphQL requests out of 5,000/hour. It pauses at low limits, backs off on secondary
 limits and halves the page size if GitHub times out on huge PRs.
 
-**My team barely writes review comments.**
-Then there's little to learn. Try `--prs 1000`, or lower `minOccurrences` to `1` in the config.
+**My team barely writes review comments.** (or: the repo isn't on GitHub)
+Run `/ghost:learn --from-code`: it learns the conventions straight from the code, no PRs or `gh` needed. For
+review history, try `--prs 1000`, or lower `minOccurrences` to `1` in the config.
 
 **How is this different from a linter or CLAUDE.md?**
 Linters enforce what someone already wrote down; ghost-reviewer finds what nobody wrote down. Unlike

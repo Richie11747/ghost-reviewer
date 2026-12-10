@@ -73,6 +73,8 @@ async function timeHook(root: string, sample: string): Promise<number | null> {
   return Math.min(...times);
 }
 
+const NOTE = " Only needed to learn from PR reviews; `/ghost:learn --from-code` works without it.";
+
 export async function runDoctor(cwd: string): Promise<Check[]> {
   const checks: Check[] = [];
 
@@ -90,7 +92,7 @@ export async function runDoctor(cwd: string): Promise<Check[]> {
   checks.push(
     gh.ok
       ? { name: "GitHub CLI", status: "ok", detail: gh.out.split("\n")[0]!.replace(/^gh version /, "") }
-      : { name: "GitHub CLI", status: "fail", detail: "not found", fix: "Install gh from https://cli.github.com, then run `gh auth login`." },
+      : { name: "GitHub CLI", status: "warn", detail: "not found", fix: `Install gh from https://cli.github.com, then run \`gh auth login\`.${NOTE}` },
   );
   if (gh.ok) {
     const auth = await tool("gh", ["auth", "status"]);
@@ -99,14 +101,14 @@ export async function runDoctor(cwd: string): Promise<Check[]> {
     checks.push(
       auth.ok
         ? { name: "GitHub login", status: "ok", detail: account ? `logged in as ${account}` : "logged in" }
-        : { name: "GitHub login", status: "fail", detail: "not logged in", fix: "Run `gh auth login`." },
+        : { name: "GitHub login", status: "warn", detail: "not logged in", fix: `Run \`gh auth login\`.${NOTE}` },
     );
     if (auth.ok) {
       const rl = await tool("gh", ["api", "rate_limit", "--jq", ".resources.graphql | \"\\(.remaining)/\\(.limit)\""]);
       const [remaining] = rl.out.split("/").map(Number);
       checks.push(
         !rl.ok
-          ? { name: "GitHub API", status: "fail", detail: "unreachable", fix: "Check your network or proxy; `gh api rate_limit` must work." }
+          ? { name: "GitHub API", status: "warn", detail: "unreachable", fix: `Check your network or proxy; \`gh api rate_limit\` must work.${NOTE}` }
           : remaining! < 200
             ? { name: "GitHub API", status: "warn", detail: `GraphQL quota low: ${rl.out}`, fix: "Wait for the hourly reset before /ghost:learn." }
             : { name: "GitHub API", status: "ok", detail: `GraphQL quota ${rl.out}` },
@@ -127,7 +129,7 @@ export async function runDoctor(cwd: string): Promise<Check[]> {
       const repo = await detectRepo(root);
       checks.push({ name: "GitHub remote", status: "ok", detail: repo.nameWithOwner });
     } catch (e) {
-      checks.push({ name: "GitHub remote", status: "fail", detail: e instanceof Error ? e.message : String(e), fix: e instanceof GhostError ? e.hint : undefined });
+      checks.push({ name: "GitHub remote", status: "warn", detail: e instanceof Error ? e.message : String(e), fix: `${e instanceof GhostError && e.hint ? e.hint : ""}${NOTE}`.trim() });
     }
   }
 
@@ -143,7 +145,7 @@ export async function runDoctor(cwd: string): Promise<Check[]> {
 
   let rules: RulesFile | null = null;
   if (!existsSync(p.rulesJson)) {
-    checks.push({ name: "Team rules", status: "warn", detail: "no rules learned yet", fix: "Run `/ghost:learn`." });
+    checks.push({ name: "Team rules", status: "warn", detail: "no rules learned yet", fix: "Run `/ghost:learn` (from PR reviews) or `/ghost:learn --from-code` (from the code itself)." });
   } else {
     try {
       rules = JSON.parse(readFileSync(p.rulesJson, "utf8")) as RulesFile;
@@ -151,7 +153,7 @@ export async function runDoctor(cwd: string): Promise<Check[]> {
       const candidates = rules.rules.filter((r) => r.status === "candidate").length;
       const ageDays = Math.floor((Date.now() - Date.parse(rules.generatedAt)) / 86_400_000);
       const detail = `${active} active, ${candidates} candidates, learned ${ageDays} day${ageDays === 1 ? "" : "s"} ago from ${rules.source.prsScanned} PRs`;
-      if (active === 0) checks.push({ name: "Team rules", status: "warn", detail, fix: "No recurring rules yet: scan more history with `/ghost:learn --prs 500`." });
+      if (active === 0) checks.push({ name: "Team rules", status: "warn", detail, fix: "No recurring rules yet: scan more history with `/ghost:learn --prs 500`, or learn from the code with `/ghost:learn --from-code`." });
       else if (ageDays > 60) checks.push({ name: "Team rules", status: "warn", detail, fix: "Rules are getting old: run `/ghost:learn` to add recent PRs." });
       else checks.push({ name: "Team rules", status: "ok", detail });
     } catch (e) {
@@ -172,7 +174,8 @@ export async function runDoctor(cwd: string): Promise<Check[]> {
   }
 
   if (rules && rules.rules.length) {
-    const sample = rules.rules.find((r) => r.status === "active")?.evidence.find((e) => e.path)?.path ?? "src/index.ts";
+    const active = rules.rules.find((r) => r.status === "active");
+    const sample = active?.evidence.find((e) => e.path)?.path ?? active?.codeEvidence?.[0]?.path ?? "src/index.ts";
     const ms = await timeHook(root, sample);
     if (ms === null) checks.push({ name: "Edit hook", status: "warn", detail: "could not run dist/hook.mjs", fix: "Reinstall the plugin: `/plugin install ghost@ghost-reviewer`." });
     else checks.push({ name: "Edit hook", status: ms < 200 ? "ok" : "warn", detail: `${Math.round(ms)} ms per edit (incl. Node startup)`, fix: ms < 200 ? undefined : "Large rules.json? Mute rarely useful rules with `/ghost:rules mute <id>`." });

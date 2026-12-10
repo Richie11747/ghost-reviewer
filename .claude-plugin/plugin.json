@@ -1,7 +1,7 @@
 {
   "name": "ghost",
   "displayName": "ghost-reviewer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Learns your team's unwritten code review rules from GitHub PR history and checks Claude's changes against them before you push.",
   "author": { "name": "ghost-reviewer contributors" },
   "homepage": "https://github.com/Richie11747/ghost-reviewer",

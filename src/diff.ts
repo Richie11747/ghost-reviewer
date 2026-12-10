@@ -230,7 +230,12 @@ export function buildReviewContext(files: readonly FileDiff[], rulesFile: RulesF
   for (const { rule, label } of inScope.values()) {
     out.push(`### ${label} \`${rule.id}\`: ${rule.title}`);
     const prCount = new Set(rule.evidence.map((e) => e.pr)).size;
-    out.push(`${rule.occurrences} review comments in ${prCount} PR${prCount === 1 ? "" : "s"} by ${reviewerList(rule)} · applies to ${rule.globs.join(", ")}`);
+    const files = [...new Set((rule.codeEvidence ?? []).map((c) => c.path))];
+    const seen = [
+      rule.occurrences ? `${rule.occurrences} review comments in ${prCount} PR${prCount === 1 ? "" : "s"} by ${reviewerList(rule)}` : "",
+      files.length ? `followed in ${files.length} files of the code (e.g. ${files.slice(0, 2).join(", ")})` : "",
+    ].filter(Boolean);
+    out.push(`${seen.join(" · ")} · applies to ${rule.globs.join(", ")}`);
     out.push(rule.description);
     if (rule.code?.bad) out.push(`Avoid:\n\`\`\`\n${rule.code.bad}\n\`\`\``);
     if (rule.code?.good) out.push(`Prefer:\n\`\`\`\n${rule.code.good}\n\`\`\``);

@@ -49,11 +49,16 @@ function oneLine(code: string | undefined, limit = 110): string | null {
 }
 
 export function formatContext(relPath: string, rules: readonly Rule[]): string {
-  const lines = [`[ghost-reviewer] Team review rules for ${relPath}, learned from this repo's PR review history. Follow them in this edit:`];
+  const lines = [`[ghost-reviewer] Team conventions for ${relPath}, learned from this repo's PR reviews and code. Follow them in this edit:`];
   rules.forEach((r, i) => {
-    const prs = new Set(r.evidence.map((e) => e.pr)).size;
-    const who = r.reviewers[0] ? `, mostly @${r.reviewers[0].login}` : "";
-    lines.push(`${i + 1}. ${r.title}: ${r.description} (${r.occurrences}× in ${prs} PRs${who})`);
+    const seen: string[] = [];
+    if (r.occurrences) {
+      const prs = new Set(r.evidence.map((e) => e.pr)).size;
+      seen.push(`${r.occurrences}× in ${prs} PRs${r.reviewers[0] ? `, mostly @${r.reviewers[0].login}` : ""}`);
+    }
+    const files = new Set((r.codeEvidence ?? []).map((c) => c.path));
+    if (files.size) seen.push(`followed in ${files.size} files, e.g. ${[...files][0]}`);
+    lines.push(`${i + 1}. ${r.title}: ${r.description} (${seen.join("; ")})`);
     const bad = oneLine(r.code?.bad);
     const good = oneLine(r.code?.good);
     if (bad && good) lines.push(`   Avoid \`${bad}\` → prefer \`${good}\``);

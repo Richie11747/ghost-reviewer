@@ -24,6 +24,14 @@ export interface ReviewComment {
   replyTo?: string;
 }
 
+/** A place in the codebase that follows a convention (evidence for rules learned from code). */
+export interface CodeRef {
+  path: string;
+  line: number;
+  /** The line itself, trimmed, captured at merge time. */
+  snippet?: string;
+}
+
 export interface CodeExample {
   bad?: string;
   good?: string;
@@ -60,6 +68,8 @@ export interface Rule {
    * Stored compactly so rules.json is self-contained (the comment cache is not committed).
    */
   evidence: EvidenceRef[];
+  /** Places in the code that follow this rule (from `ghost scan`). Absent for rules learned only from reviews. */
+  codeEvidence?: CodeRef[];
   status: RuleStatus;
 }
 
@@ -80,6 +90,8 @@ export interface RulesFile {
     prsScanned: number;
     commentsKept: number;
     lastMergedAt: string | null;
+    /** Source files read by the last `ghost scan`, when rules were also learned from code. */
+    filesScanned?: number;
   };
   rules: Rule[];
 }
@@ -91,7 +103,10 @@ export interface ClusterOp {
   title?: string;
   description?: string;
   globs?: string[];
-  commentIds: string[];
+  /** Review comments that express the rule (from `ghost fetch` batches). */
+  commentIds?: string[];
+  /** `path:line` places in the code that follow the rule (from `ghost scan` batches). */
+  codeRefs?: string[];
   code?: CodeExample;
 }
 
@@ -105,4 +120,10 @@ export interface FetchState {
   processedPrs: number[];
   dropped: Record<string, number>;
   fetchedAt: string | null;
+}
+
+/** What the last `ghost scan` read, so merge can verify the `path:line` refs Claude cites. */
+export interface ScanState {
+  scannedAt: string;
+  files: Array<{ id: string; path: string; lines: number }>;
 }

@@ -1,3 +1,4 @@
+import { codeFileCount } from "./merge.ts";
 import type { Rule, RulesFile } from "./types.ts";
 
 /** Renders rules.md: the human-readable, reviewable twin of rules.json. */
@@ -20,11 +21,20 @@ export function reviewerList(rule: Rule, max = 3): string {
   return shown.join(", ") + (rest > 0 ? ` +${rest} more` : "");
 }
 
+/** "12 comments · @martin (8) · 2025-01-02 → 2026-11-20 · followed in 9 files" */
+export function provenance(rule: Rule): string {
+  const parts: string[] = [];
+  if (rule.occurrences) parts.push(`${rule.occurrences} comments`, reviewerList(rule), `${rule.firstSeen} → ${rule.lastSeen}`);
+  const files = codeFileCount(rule);
+  if (files) parts.push(`followed in ${files} file${files === 1 ? "" : "s"} of the code`);
+  return parts.join(" · ");
+}
+
 export function renderRule(rule: Rule, index: number): string {
   const lines = [
     `### ${index}. ${rule.title}`,
     "",
-    `\`${rule.id}\` · weight **${rule.weight}** · ${rule.occurrences} comments · ${reviewerList(rule)} · ${rule.firstSeen} → ${rule.lastSeen}`,
+    `\`${rule.id}\` · weight **${rule.weight}** · ${provenance(rule)}`,
     "",
     `**Applies to:** ${rule.globs.map((g) => `\`${g}\``).join(", ")}`,
     "",
@@ -39,7 +49,19 @@ export function renderRule(rule: Rule, index: number): string {
     lines.push("", "Evidence:");
     for (const ex of rule.examples) lines.push(`- [PR #${ex.pr}](${ex.url}) @${ex.reviewer}: "${ex.quote.replace(/\n/g, " ")}"`);
   }
+  const refs = (rule.codeEvidence ?? []).filter((c, i, all) => all.findIndex((o) => o.path === c.path) === i).slice(0, 3);
+  if (refs.length) {
+    lines.push("", "In the code:");
+    for (const c of refs) lines.push(`- \`${c.path}:${c.line}\`${c.snippet ? `: \`${c.snippet.replace(/`/g, "'")}\`` : ""}`);
+  }
   return lines.join("\n");
+}
+
+function learnedFrom(file: RulesFile): string {
+  const parts: string[] = [];
+  if (file.source.prsScanned) parts.push(`${file.source.prsScanned} merged PRs and ${file.source.commentsKept} human review comments`);
+  if (file.source.filesScanned) parts.push(`${file.source.filesScanned} source files`);
+  return parts.join(" and ") || "this repository";
 }
 
 export function renderRulesMd(file: RulesFile): string {
@@ -49,15 +71,15 @@ export function renderRulesMd(file: RulesFile): string {
   const out = [
     `# Team review rules: ${file.repo}`,
     "",
-    `> Learned by [ghost-reviewer](https://github.com/Richie11747/ghost-reviewer) from ${file.source.prsScanned} merged PRs and ${file.source.commentsKept} human review comments. ` +
+    `> Learned by [ghost-reviewer](https://github.com/Richie11747/ghost-reviewer) from ${learnedFrom(file)}. ` +
       `Generated ${file.generatedAt.slice(0, 10)}. Edit \`rules.json\` (or set \`"status": "muted"\`) to adjust; re-run \`/ghost:learn\` to update.`,
     "",
-    `**${active.length} active rule${active.length === 1 ? "" : "s"}**, ranked by weight (recent comments from more reviewers count more).`,
+    `**${active.length} active rule${active.length === 1 ? "" : "s"}**, ranked by weight (recent comments from more reviewers, and conventions followed across more files, count more).`,
     "",
   ];
   active.forEach((r, i) => out.push(renderRule(r, i + 1), ""));
   if (candidates.length) {
-    out.push(`## Candidates (${candidates.length})`, "", "Themes seen in a single PR so far. They become active when reviewers raise them in another PR.", "");
+    out.push(`## Candidates (${candidates.length})`, "", "Themes seen in a single PR or in only a few files so far. They become active when reviewers raise them in another PR or more of the code follows them.", "");
     for (const r of candidates) out.push(`- \`${r.id}\`: ${r.title} (${r.globs.join(", ")})`);
     out.push("");
   }

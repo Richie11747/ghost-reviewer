@@ -17,6 +17,14 @@ export interface GhostConfig {
   exclude: string[];
   /** Comments per batch handed to Claude for clustering. */
   batchSize: number;
+  /** A convention seen in this many distinct files (by `ghost scan`) becomes an active rule. */
+  minCodeFiles: number;
+  /** Max source files `ghost scan` hands to Claude (a stratified sample when the repo is bigger). */
+  scanMaxFiles: number;
+  /** Lines shown per file in scan batches. */
+  scanLinesPerFile: number;
+  /** Approximate lines of code per scan batch. */
+  scanBatchLines: number;
 }
 
 export const DEFAULT_CONFIG: GhostConfig = {
@@ -28,6 +36,10 @@ export const DEFAULT_CONFIG: GhostConfig = {
   include: [],
   exclude: ["**/package-lock.json", "**/yarn.lock", "**/pnpm-lock.yaml", "**/*.min.js", "**/dist/**", "**/vendor/**"],
   batchSize: 120,
+  minCodeFiles: 3,
+  scanMaxFiles: 300,
+  scanLinesPerFile: 150,
+  scanBatchLines: 3500,
 };
 
 export function loadConfig(p: Paths): GhostConfig {

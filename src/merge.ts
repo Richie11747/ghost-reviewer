@@ -1,7 +1,7 @@
 import { GhostError } from "./errors.ts";
 import { cleanBody } from "./filter.ts";
 import { deriveGlobs, normalizePath } from "./glob.ts";
-import type { ClusterFile, ClusterOp, EvidenceRef, ReviewComment, Rule, RuleExample, RulesFile } from "./types.ts";
+import type { ClusterFile, ClusterOp, CodeRef, EvidenceRef, ReviewComment, Rule, RuleExample, RulesFile } from "./types.ts";
 
 /**
  * Incremental, idempotent merge of Claude's clustering output into rules.json.
@@ -9,16 +9,28 @@ import type { ClusterFile, ClusterOp, EvidenceRef, ReviewComment, Rule, RuleExam
  * Guarantees:
  *  - re-applying the same ops changes nothing (evidence is a set keyed by comment id);
  *  - `create` for a theme that already exists becomes an `update` (by id or by similar title);
- *  - every number in a rule is recomputed from its evidence, never trusted from the model.
+ *  - every number in a rule is recomputed from its evidence, never trusted from the model;
+ *  - `path:line` code evidence is only accepted for files the last `ghost scan` actually read.
  */
 
 export const HALF_LIFE_DAYS = 180;
 export const DUPLICATE_TITLE_SIMILARITY = 0.6;
+/** Each distinct file following a convention adds this much weight, up to CODE_WEIGHT_FILES files. */
+export const CODE_WEIGHT_PER_FILE = 0.25;
+export const CODE_WEIGHT_FILES = 20;
+/** Code evidence kept per rule (rules.json stays small and reviewable). */
+export const MAX_CODE_REFS = 30;
 
 export interface MergeContext {
   comments: ReadonlyMap<string, ReviewComment>;
   now: Date;
   minOccurrences: number;
+  /** Distinct files a code-derived convention needs to become active (default 3). */
+  minCodeFiles?: number;
+  /** Files read by the last `ghost scan`: path -> line count. Code refs outside it are rejected. */
+  codeFiles?: ReadonlyMap<string, number>;
+  /** Reads the line at path:line, for rules.md evidence. */
+  snippet?: (path: string, line: number) => string | undefined;
 }
 
 export interface MergeReport {
@@ -26,6 +38,7 @@ export interface MergeReport {
   updated: string[];
   dedupedIntoExisting: Array<{ proposed: string; into: string }>;
   unknownCommentIds: string[];
+  unknownCodeRefs: string[];
   skipped: Array<{ id: string; reason: string }>;
 }
 
@@ -66,7 +79,11 @@ export function titleSimilarity(a: string, b: string): number {
 /** Validates the JSON Claude wrote. Errors are precise so Claude can fix and retry. */
 export function validateClusterFile(data: unknown, source = "clusters"): ClusterFile {
   const fail = (msg: string): never => {
-    throw new GhostError("bad-clusters", `${source}: ${msg}`, 'Expected {"ops":[{"op":"create"|"update","id":"kebab-id","commentIds":["c_1"],...}]}');
+    throw new GhostError(
+      "bad-clusters",
+      `${source}: ${msg}`,
+      'Expected {"ops":[{"op":"create"|"update","id":"kebab-id","commentIds":["c_1"]} or {..., "codeRefs":["src/a.ts:12"]}]}',
+    );
   };
   if (!data || typeof data !== "object" || !Array.isArray((data as ClusterFile).ops)) fail('missing "ops" array');
   const ops = (data as ClusterFile).ops;
@@ -74,12 +91,15 @@ export function validateClusterFile(data: unknown, source = "clusters"): Cluster
     const at = `ops[${i}]`;
     if (op.op !== "create" && op.op !== "update") fail(`${at}.op must be "create" or "update"`);
     if (typeof op.id !== "string" || !op.id.trim()) fail(`${at}.id must be a non-empty string`);
-    if (!Array.isArray(op.commentIds) || op.commentIds.some((c) => typeof c !== "string")) fail(`${at}.commentIds must be an array of strings`);
+    const strings = (v: unknown) => v === undefined || (Array.isArray(v) && v.every((c) => typeof c === "string"));
+    if (!strings(op.commentIds)) fail(`${at}.commentIds must be an array of strings`);
+    if (!strings(op.codeRefs)) fail(`${at}.codeRefs must be an array of "path:line" strings`);
     if (op.op === "create" && (typeof op.title !== "string" || typeof op.description !== "string")) {
       fail(`${at}: "create" needs "title" and "description"`);
     }
     if (op.globs !== undefined && (!Array.isArray(op.globs) || op.globs.some((g) => typeof g !== "string"))) fail(`${at}.globs must be an array of strings`);
     if (op.code !== undefined && (typeof op.code !== "object" || op.code === null)) fail(`${at}.code must be an object {bad, good}`);
+    if (!op.commentIds?.length && !op.codeRefs?.length) fail(`${at} needs "commentIds" (from review batches) or "codeRefs" (from code batches)`);
   });
   return { ops };
 }
@@ -88,6 +108,14 @@ function evidenceOf(c: ReviewComment): EvidenceRef {
   const ref: EvidenceRef = { id: c.id, pr: c.pr, reviewer: c.author, date: c.createdAt.slice(0, 10) };
   if (c.path) ref.path = c.path;
   return ref;
+}
+
+/** Parses `path:line` (also `path#L12` and `path:12-20`, taking the first line). */
+export function parseCodeRef(ref: string): { path: string; line: number } | null {
+  const m = ref.trim().match(/^(.+?)(?::|#L)(\d+)(?:[-:,].*)?$/);
+  if (!m) return null;
+  const line = Number(m[2]);
+  return line > 0 ? { path: normalizePath(m[1]!.replace(/^\.\//, "")), line } : null;
 }
 
 function uniqueId(base: string, taken: ReadonlySet<string>): string {
@@ -109,19 +137,34 @@ function cleanCode(code: ClusterOp["code"]): Rule["code"] | undefined {
 }
 
 export function applyOps(file: RulesFile, ops: readonly ClusterOp[], ctx: MergeContext): { file: RulesFile; report: MergeReport } {
-  const report: MergeReport = { created: [], updated: [], dedupedIntoExisting: [], unknownCommentIds: [], skipped: [] };
-  const rules = file.rules.map((r) => ({ ...r, evidence: [...r.evidence], globs: [...r.globs] }));
+  const report: MergeReport = { created: [], updated: [], dedupedIntoExisting: [], unknownCommentIds: [], unknownCodeRefs: [], skipped: [] };
+  const rules: Rule[] = file.rules.map((r) => {
+    const copy: Rule = { ...r, evidence: [...r.evidence], globs: [...r.globs] };
+    if (r.codeEvidence) copy.codeEvidence = [...r.codeEvidence];
+    return copy;
+  });
   const byId = new Map(rules.map((r) => [r.id, r]));
 
   for (const op of ops) {
     const evidence: EvidenceRef[] = [];
-    for (const cid of op.commentIds) {
+    for (const cid of op.commentIds ?? []) {
       const c = ctx.comments.get(cid);
       if (c) evidence.push(evidenceOf(c));
       else report.unknownCommentIds.push(cid);
     }
-    if (!evidence.length) {
-      report.skipped.push({ id: op.id, reason: "no known comment ids" });
+    const codeEvidence: CodeRef[] = [];
+    for (const raw of op.codeRefs ?? []) {
+      const ref = parseCodeRef(raw);
+      const lines = ref ? ctx.codeFiles?.get(ref.path) : undefined;
+      if (!ref || lines === undefined || ref.line > lines) {
+        report.unknownCodeRefs.push(raw);
+        continue;
+      }
+      const snippet = ctx.snippet?.(ref.path, ref.line);
+      codeEvidence.push(snippet ? { ...ref, snippet } : ref);
+    }
+    if (!evidence.length && !codeEvidence.length) {
+      report.skipped.push({ id: op.id, reason: op.codeRefs?.length ? "no code refs to files read by the last scan" : "no known comment ids" });
       continue;
     }
 
@@ -141,6 +184,7 @@ export function applyOps(file: RulesFile, ops: readonly ClusterOp[], ctx: MergeC
     if (target) {
       const have = new Set(target.evidence.map((e) => e.id));
       for (const e of evidence) if (!have.has(e.id)) target.evidence.push(e);
+      if (codeEvidence.length) target.codeEvidence = [...(target.codeEvidence ?? []), ...codeEvidence];
       target.globs = [...new Set([...target.globs, ...cleanGlobs(op.globs)])];
       if (op.description?.trim()) target.description = op.description.trim();
       const code = cleanCode(op.code);
@@ -167,6 +211,7 @@ export function applyOps(file: RulesFile, ops: readonly ClusterOp[], ctx: MergeC
       evidence: dedupeEvidence(evidence),
       status: "candidate",
     };
+    if (codeEvidence.length) rule.codeEvidence = codeEvidence;
     const code = cleanCode(op.code);
     if (code) rule.code = code;
     rules.push(rule);
@@ -182,6 +227,26 @@ function dedupeEvidence(evidence: readonly EvidenceRef[]): EvidenceRef[] {
   const seen = new Map<string, EvidenceRef>();
   for (const e of evidence) if (!seen.has(e.id)) seen.set(e.id, e);
   return [...seen.values()];
+}
+
+/** Code refs de-duplicated by path:line, one per file first so evidence covers many files. */
+export function dedupeCodeEvidence(refs: readonly CodeRef[]): CodeRef[] {
+  const seen = new Map<string, CodeRef>();
+  for (const r of refs) {
+    const key = `${r.path}:${r.line}`;
+    const prev = seen.get(key);
+    if (!prev || (!prev.snippet && r.snippet)) seen.set(key, r);
+  }
+  const all = [...seen.values()].sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+  const firstPerFile: CodeRef[] = [];
+  const rest: CodeRef[] = [];
+  const files = new Set<string>();
+  for (const r of all) (files.has(r.path) ? rest : firstPerFile).push(r), files.add(r.path);
+  return [...firstPerFile, ...rest].slice(0, MAX_CODE_REFS).sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+}
+
+export function codeFileCount(rule: Pick<Rule, "codeEvidence">): number {
+  return new Set((rule.codeEvidence ?? []).map((r) => r.path)).size;
 }
 
 export function computeWeight(evidence: readonly EvidenceRef[], now: Date): number {
@@ -228,10 +293,17 @@ export function recompute(rule: Rule, ctx: MergeContext): Rule {
   const counts = new Map<string, number>();
   for (const e of evidence) counts.set(e.reviewer, (counts.get(e.reviewer) ?? 0) + 1);
   const reviewers = [...counts.entries()].map(([login, count]) => ({ login, count })).sort((a, b) => b.count - a.count || a.login.localeCompare(b.login));
-  const globs = rule.globs.length ? rule.globs : deriveGlobs(evidence.map((e) => e.path ?? "").filter(Boolean));
-  // A convention is "recurring" only if it came up in several PRs, not several times in one.
+  const codeEvidence = rule.codeEvidence?.length ? dedupeCodeEvidence(rule.codeEvidence) : undefined;
+  const files = codeFileCount({ codeEvidence });
+  const globs = rule.globs.length
+    ? rule.globs
+    : deriveGlobs([...evidence.map((e) => e.path ?? ""), ...(codeEvidence ?? []).map((r) => r.path)].filter(Boolean));
+  // A convention is "recurring" only if it came up in several PRs (not several times in one),
+  // or the code itself follows it in several files.
   const distinctPrs = new Set(evidence.map((e) => e.pr)).size;
-  const status = rule.status === "muted" ? "muted" : distinctPrs >= ctx.minOccurrences ? "active" : "candidate";
+  const recurring = (evidence.length > 0 && distinctPrs >= ctx.minOccurrences) || files >= (ctx.minCodeFiles ?? 3);
+  const status = rule.status === "muted" ? "muted" : recurring ? "active" : "candidate";
+  const codeWeight = Math.min(files, CODE_WEIGHT_FILES) * CODE_WEIGHT_PER_FILE;
   const out: Rule = {
     ...rule,
     globs,
@@ -240,10 +312,12 @@ export function recompute(rule: Rule, ctx: MergeContext): Rule {
     reviewers,
     firstSeen: evidence[0]?.date ?? "",
     lastSeen: evidence[evidence.length - 1]?.date ?? "",
-    weight: computeWeight(evidence, ctx.now),
+    weight: Math.round((computeWeight(evidence, ctx.now) + codeWeight) * 100) / 100,
     examples: pickExamples(evidence, ctx.comments, rule.examples),
     status,
   };
+  if (codeEvidence) out.codeEvidence = codeEvidence;
+  else delete out.codeEvidence;
   return out;
 }
 
@@ -262,5 +336,11 @@ export function batchCommentIds(batchText: string): string[] {
 export function rulesIndex(file: RulesFile | null): string {
   const rules = (file?.rules ?? []).filter((r) => r.status !== "muted");
   if (!rules.length) return "(no rules yet: every theme will be a new rule)";
-  return rules.map((r) => `- ${r.id} | ${r.title} | ${r.globs.join(", ")} | ${r.occurrences}x${r.status === "candidate" ? " (candidate)" : ""}`).join("\n");
+  return rules
+    .map((r) => {
+      const files = codeFileCount(r);
+      const seen = [r.occurrences ? `${r.occurrences}x in reviews` : "", files ? `${files} files in code` : ""].filter(Boolean).join(", ");
+      return `- ${r.id} | ${r.title} | ${r.globs.join(", ")} | ${seen}${r.status === "candidate" ? " (candidate)" : ""}`;
+    })
+    .join("\n");
 }

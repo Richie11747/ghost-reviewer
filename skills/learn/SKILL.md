@@ -1,18 +1,29 @@
 ---
 name: learn
-description: Learn this team's unwritten code review rules from the review comments on recently merged GitHub pull requests, and write them to .claude/ghost/rules.md and rules.json. Incremental on re-runs.
-argument-hint: "[--prs N] [--full] [--repo owner/name]"
+description: Learn this team's unwritten coding rules, from the review comments on recently merged GitHub pull requests and/or from the conventions the code itself already follows (--from-code), and write them to .claude/ghost/rules.md and rules.json. Incremental on re-runs.
+argument-hint: "[--prs N] [--full] [--repo owner/name] | --from-code [--max-files N] [--only <glob>] | --all"
 disable-model-invocation: true
 allowed-tools: Bash(node *) Read Write Glob
 ---
 
 # /ghost:learn
 
-You are turning a team's PR review history into a short list of evidence-backed review rules.
-A deterministic CLI does all GitHub access, noise filtering, merging and bookkeeping. Your job is only
-the judgement: grouping comments into themes and naming them well.
+You are turning a team's history into a short list of evidence-backed rules that developers (and Claude)
+follow when they write code here. There are two sources:
+
+- **PR reviews** (default): what reviewers keep asking for. Steps 1-4 below.
+- **The code itself** (`--from-code`): the conventions the codebase already follows consistently, so new code
+  looks like the team wrote it. Section "Learning from the code" below. Use it when the user asks, when the repo
+  has no GitHub remote or little review history, or together with reviews via `--all`.
+
+A deterministic CLI does all file and GitHub access, noise filtering, verification, merging and bookkeeping.
+Your job is only the judgement: spotting the conventions and naming them well.
 
 The CLI is `node "${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs"` (below: `ghost`). Run it from the repository root.
+
+**Pick the mode from `$ARGUMENTS`:** `--from-code` → only "Learning from the code". `--all` → steps 1-3 (without
+`--all` in the fetch arguments), then "Learning from the code", then step 4 once. Otherwise steps 1-4. If fetch
+fails because there is no GitHub remote, no `gh` login or no merged PRs, say so and offer `/ghost:learn --from-code`.
 
 ## 1. Fetch
 
@@ -88,11 +99,80 @@ node "${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs" merge "<clustersDir>/<batch-number>.js
 Do not re-read batches you have already merged. If a batch has no themes, write `{"ops": []}` and merge it
 anyway so it is marked done.
 
+## Learning from the code
+
+### A. Scan
+
+```
+node "${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs" scan [--max-files N] [--only <glob>]
+```
+
+Pass on `--max-files` / `--only` if the user gave them. It reads tracked, hand-written source files (no vendored,
+generated, minified or build output), takes a stratified sample so every area and language is represented, and
+prints a JSON summary with `batches` and `clustersDir`. On a `ghost:` error show it with its hint and stop.
+
+Before the batches, read the repo's formatter and linter configs if present (`.editorconfig`, `.prettierrc*`,
+`eslint.config.*`/`.eslintrc*`, `ruff.toml`/`pyproject.toml [tool.ruff]`, `.golangci.yml`, `rustfmt.toml`,
+`.rubocop.yml`, `tsconfig.json`): whatever those tools already enforce is **not** a rule, don't repeat it.
+
+Then run `rules --index` (step 2) so existing rules are reused.
+
+### B. Find conventions, one batch at a time
+
+Each batch shows files as `=== [f_012] path (N lines)` followed by numbered lines. Look for **conventions a new
+team member, or Claude, would likely get wrong without being told**, which the code follows consistently.
+Good conventions:
+
+- project-specific helpers and wrappers to use instead of the raw API (`use httpClient() from lib/http, not fetch`,
+  `log via logger.child(...)`, `raise AppError subclasses`, `return Result`),
+- error handling, validation, logging, configuration and dependency-injection patterns,
+- naming that a formatter doesn't enforce (file names, test names, hook/handler/service suffixes, constants),
+- module structure and layering (handlers call services, never the DB; one component per file; barrel exports),
+- test structure (framework, fixtures/factories, naming, where tests live, how mocks are made),
+- typing strictness, async style, import style (absolute aliases vs relative) where the code is consistent.
+
+Not conventions: language basics, anything a formatter/linter config already enforces, one-off code, patterns
+seen in fewer than ~3 files, and things the code does inconsistently (when the code is split, say nothing).
+
+Write the ops to `<clustersDir>/code-<batch-number>.json` with the Write tool, same format as step 3, but with
+`codeRefs` instead of `commentIds`:
+
+```json
+{
+  "ops": [
+    {
+      "op": "create",
+      "id": "handlers-return-result",
+      "title": "Handlers return Result instead of throwing",
+      "description": "API handlers return fail(...) from lib/result rather than throwing, so errors map to HTTP status in one place.",
+      "globs": ["src/api/**/*.ts"],
+      "codeRefs": ["src/api/users.ts:42", "src/api/orders.ts:17", "src/api/billing.ts:9"],
+      "code": { "good": "return fail(new NotFound(id));" }
+    },
+    { "op": "update", "id": "existing-rule-id", "codeRefs": ["src/api/users.ts:88"] }
+  ]
+}
+```
+
+- `codeRefs`: `path:line` of lines in this batch that clearly show the convention, **one per file**, as many
+  files as show it (at least 3 for a new rule). Only paths and line numbers exactly as shown in the batch: the
+  CLI rejects anything the scan didn't read.
+- `code.good`: copy a short real snippet (under ~6 lines) from the batch. Add `code.bad` only when the
+  alternative is obvious and the description says why it's avoided.
+- Prefer `update` when an existing rule (from reviews or an earlier batch) already covers the convention: code
+  evidence then backs up what reviewers asked for.
+- `title` is an imperative instruction a developer can follow; `description` says what to do and why it helps.
+
+Merge each file like in step 3 (`merge "<clustersDir>/code-<n>.json" --batch "<batch-file>"`), fix and re-run
+on validation errors, and re-run `rules --index` before the next batch. A convention becomes **active** once
+it is followed in 3 distinct files (configurable as `minCodeFiles`); with fewer it stays a candidate.
+
 ## 4. Report
 
 Read `.claude/ghost/rules.md` and give the user a short summary:
-- PRs scanned, comments kept vs filtered as noise (from the fetch summary),
+- what was learned from: PRs scanned and comments kept vs filtered (fetch summary), and/or source files read
+  and languages (scan summary),
 - number of active rules and candidates,
-- the top 5 rules by weight, each with its occurrence count and main reviewer,
+- the top 5 rules by weight, each with its evidence (occurrences and main reviewer, or how many files follow it),
 - next steps: commit `.claude/ghost/rules.json` and `rules.md` so the whole team shares them; run
   `/ghost:review` before pushing; `/ghost:stats` for the team overview.

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, rmSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { loadConfig } from "./config.ts";
 import { buildReviewContext, collectDiff, collectPrDiff } from "./diff.ts";
 import { renderDoctor, runDoctor } from "./doctor.ts";
@@ -8,6 +9,7 @@ import { gitRoot } from "./github.ts";
 import { listBatches, runFetch } from "./learn.ts";
 import { applyOps, batchCommentIds, recompute, rulesIndex, sortRules, validateClusterFile } from "./merge.ts";
 import { renderRulesMd } from "./render.ts";
+import { listCodeBatches, readSnippet, runScan } from "./scan.ts";
 import { renderStats } from "./stats.ts";
 import {
   emptyRules,
@@ -15,6 +17,7 @@ import {
   loadRules,
   loadState,
   paths,
+  readJson,
   readJsonl,
   requireRules,
   writeJson,
@@ -22,7 +25,7 @@ import {
   writeText,
   type Paths,
 } from "./store.ts";
-import type { ReviewComment, RulesFile, RuleStatus } from "./types.ts";
+import type { ReviewComment, RulesFile, RuleStatus, ScanState } from "./types.ts";
 
 /**
  * ghost CLI — the deterministic half of ghost-reviewer.
@@ -71,13 +74,16 @@ export function strFlag(flags: ParsedArgs["flags"], name: string): string | unde
   return typeof v === "string" ? v : undefined;
 }
 
-const HELP = `ghost — learn your team's review rules from GitHub PR history
+const HELP = `ghost — learn your team's review rules from GitHub PR history and from the code itself
 
-Usage: ghost <command> [options]
+Usage: ghost-reviewer <command> [options]
 
 Commands:
   fetch [--prs N] [--full] [--repo owner/name]
         Download review comments of merged PRs, filter noise, write batches for clustering.
+  scan [--max-files N] [--only <glob>]
+        Read a stratified sample of the repo's hand-written source files into batches, so Claude can
+        learn the conventions the code already follows (no network).
   merge <clusters.json> [--batch <batch.md>]
         Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
   diff [--base <branch> | --staged | --pr <number>] [--as <reviewer>]
@@ -120,15 +126,29 @@ const commands: Record<string, Handler> = {
     const clusters = validateClusterFile(raw, file);
     const comments = new Map(loadComments(p).map((c) => [c.id, c]));
     const state = loadState(p, "");
-    const current = loadRules(p) ?? emptyRules(state.repo);
-    const { file: next, report } = applyOps(current, clusters.ops, { comments, now: new Date(), minOccurrences: cfg.minOccurrences });
+    const scan = readJson<ScanState | null>(p.codeFiles, null);
+    const root = dirname(dirname(p.dir));
+    const current = loadRules(p) ?? emptyRules(state.repo || basename(root));
+    const { file: next, report } = applyOps(current, clusters.ops, {
+      comments,
+      now: new Date(),
+      minOccurrences: cfg.minOccurrences,
+      minCodeFiles: cfg.minCodeFiles,
+      codeFiles: new Map((scan?.files ?? []).map((f) => [f.path, f.lines])),
+      snippet: (path, line) => readSnippet(root, path, line),
+    });
     next.repo = state.repo || next.repo;
-    next.source = { prsScanned: state.processedPrs.length, commentsKept: comments.size, lastMergedAt: state.lastMergedAt };
+    next.source = {
+      prsScanned: state.processedPrs.length,
+      commentsKept: comments.size,
+      lastMergedAt: state.lastMergedAt,
+      ...(scan || current.source.filesScanned ? { filesScanned: scan?.files.length ?? current.source.filesScanned } : {}),
+    };
     saveRules(p, next);
 
     // Mark the batch (or at least the referenced comments) as clustered.
     const batch = strFlag(args.flags, "batch");
-    const consumed = new Set(batch && existsSync(batch) ? batchCommentIds(readFileSync(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds));
+    const consumed = new Set(batch && existsSync(batch) ? batchCommentIds(readFileSync(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds ?? []));
     const pending = readJsonl<ReviewComment>(p.pending).filter((c) => !consumed.has(c.id));
     writeJsonl(p.pending, pending);
     if (batch && existsSync(batch)) rmSync(batch);
@@ -140,6 +160,7 @@ const commands: Record<string, Handler> = {
           rules: { active: next.rules.filter((r) => r.status === "active").length, candidates: next.rules.filter((r) => r.status === "candidate").length },
           pendingComments: pending.length,
           remainingBatches: listBatches(p).length,
+          remainingCodeBatches: listCodeBatches(p).length,
         },
         null,
         2,
@@ -209,6 +230,16 @@ const commands: Record<string, Handler> = {
     await setStatus(args, "active");
   },
 
+  async scan(args) {
+    const only = strFlag(args.flags, "only");
+    const summary = await runScan({
+      cwd: process.cwd(),
+      maxFiles: intFlag(args.flags, "max-files"),
+      only: only ? only.split(",").map((g) => g.trim()).filter(Boolean) : undefined,
+    });
+    process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
+  },
+
   async fetch(args) {
     const summary = await runFetch({
       cwd: process.cwd(),
@@ -230,7 +261,8 @@ async function setStatus(args: ParsedArgs, status: RuleStatus): Promise<void> {
   const cfg = loadConfig(p);
   rule.status = status;
   const comments = new Map(loadComments(p).map((c) => [c.id, c]));
-  file.rules = sortRules(file.rules.map((r) => (r.id === id ? recompute(r, { comments, now: new Date(), minOccurrences: cfg.minOccurrences }) : r)));
+  const ctx = { comments, now: new Date(), minOccurrences: cfg.minOccurrences, minCodeFiles: cfg.minCodeFiles };
+  file.rules = sortRules(file.rules.map((r) => (r.id === id ? recompute(r, ctx) : r)));
   saveRules(p, file);
   process.stdout.write(`${id}: ${file.rules.find((r) => r.id === id)!.status}\n`);
 }
