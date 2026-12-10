@@ -1,6 +1,6 @@
 {
   "name": "ghost-reviewer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Learn your team's unwritten code review rules from GitHub PR history and enforce them in Claude Code before you push.",
   "type": "module",
   "private": true,
