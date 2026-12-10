@@ -25,6 +25,10 @@ export interface GhostConfig {
   scanLinesPerFile: number;
   /** Approximate lines of code per scan batch. */
   scanBatchLines: number;
+  /** `ghost check` exits non-zero on: "error" (default), "warning", or "never". */
+  failOn: "error" | "warning" | "never";
+  /** Share of measured files that must already conform before a check is enforced as an error. */
+  enforceThreshold: number;
 }
 
 export const DEFAULT_CONFIG: GhostConfig = {
@@ -40,6 +44,8 @@ export const DEFAULT_CONFIG: GhostConfig = {
   scanMaxFiles: 300,
   scanLinesPerFile: 150,
   scanBatchLines: 3500,
+  failOn: "error",
+  enforceThreshold: 0.95,
 };
 
 export function loadConfig(p: Paths): GhostConfig {

@@ -23,6 +23,16 @@ node "${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs" diff $ARGUMENTS
 The output lists the **rules in scope** (labelled R1, R2, ...) and, per changed file, the diff with
 new-file line numbers in the left column (`+` added, ` ` context, `-` removed).
 
+Then run the deterministic checks on the same changes (skip for `--pr`):
+
+```
+node "${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs" check $ARGUMENTS --fail-on never
+```
+
+Every violation it prints is a finding already (rule id, `file:line`, the offending line): include them all
+in the output, marked "(automatic check)", and don't re-derive them. Exit code 2 means the check could not
+run: mention it and continue.
+
 ## 2. Review
 
 For each file, check only the **added or modified lines** (`+`) against **the rules listed for that file**.

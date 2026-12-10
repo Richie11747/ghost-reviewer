@@ -32,6 +32,28 @@ export interface CodeRef {
   snippet?: string;
 }
 
+/**
+ * A machine-checkable form of a rule, evaluated without a model by `ghost check`, the git pre-push hook,
+ * CI and the post-edit hook. Only changed code is checked: added lines (forbid) and added files (require).
+ */
+export interface RuleCheck {
+  /** JS regex. A violation when an added line matches. */
+  forbid?: string;
+  /** JS regex (multiline). A violation when an added file's content does not match. */
+  require?: string;
+  ignoreCase?: boolean;
+  /** For `require`: also check modified files, not only added ones (default false). */
+  allFiles?: boolean;
+  /** Shown on violations. Defaults to the rule title. */
+  message?: string;
+  /** error: blocks push/CI. warning: reported only. Derived from `measured` unless `pinned`. */
+  severity: "error" | "warning";
+  /** Set by `ghost enforce` / `ghost advise`: re-measuring no longer changes the severity. */
+  pinned?: boolean;
+  /** How existing code fares against the check: the evidence that it is safe to enforce. */
+  measured?: { files: number; conforming: number; at: string };
+}
+
 export interface CodeExample {
   bad?: string;
   good?: string;
@@ -70,6 +92,8 @@ export interface Rule {
   evidence: EvidenceRef[];
   /** Places in the code that follow this rule (from `ghost scan`). Absent for rules learned only from reviews. */
   codeEvidence?: CodeRef[];
+  /** Deterministic check, when the rule can be expressed as a pattern. */
+  check?: RuleCheck;
   status: RuleStatus;
 }
 
@@ -108,6 +132,8 @@ export interface ClusterOp {
   /** `path:line` places in the code that follow the rule (from `ghost scan` batches). */
   codeRefs?: string[];
   code?: CodeExample;
+  /** Proposed deterministic check; merge validates it and measures it against the scanned code. */
+  check?: { forbid?: string; require?: string; ignoreCase?: boolean; allFiles?: boolean; message?: string };
 }
 
 export interface ClusterFile {

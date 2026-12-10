@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { GhostError } from "./errors.ts";
 import { run } from "./exec.ts";
 import { matchAny, normalizePath } from "./glob.ts";
-import { reviewerList } from "./render.ts";
+import { describeCheck, reviewerList } from "./render.ts";
 import type { ReviewComment, Rule, RulesFile } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -149,6 +149,32 @@ export async function collectDiff(root: string, opts: { staged?: boolean; base?:
   return { description: `${base} (merge-base ${mergeBase.slice(0, 8)}) + uncommitted + untracked`, files };
 }
 
+/** git's empty tree: diffing against it shows every file of a commit as added. */
+export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/** The diff between two commits (e.g. what a push sends). `from` may be EMPTY_TREE. */
+export async function collectRange(root: string, from: string, to: string): Promise<CollectedDiff> {
+  const out = await git(root, ["diff", from, to, ...DIFF_FLAGS]);
+  if (out === null) throw new GhostError("git-diff", `git diff ${from}..${to} failed.`, "Check that both commits exist locally (git fetch).");
+  const label = from === EMPTY_TREE ? `all files at ${to.slice(0, 8)}` : `${from.slice(0, 8)}..${to.slice(0, 8)}`;
+  return { description: label, files: parseUnifiedDiff(out) };
+}
+
+/** Content of `path` at commit `rev`, or null. */
+export async function showFile(root: string, rev: string, path: string): Promise<string | null> {
+  return git(root, ["show", `${rev}:${path}`]);
+}
+
+/** Merge-base of `rev` with the detected (or given) base branch, or null. */
+export async function mergeBaseWith(root: string, rev: string, base: string | null): Promise<string | null> {
+  try {
+    const b = await resolveBase(root, base);
+    return (await git(root, ["merge-base", rev, b]))?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /** Downloads the diff of a GitHub pull request (open or merged) with `gh pr diff`. */
 export async function collectPrDiff(root: string, pr: number): Promise<CollectedDiff> {
   const view = await run("gh", ["pr", "view", String(pr), "--json", "number,title,author,url,state,baseRefName"], { cwd: root });
@@ -236,6 +262,8 @@ export function buildReviewContext(files: readonly FileDiff[], rulesFile: RulesF
       files.length ? `followed in ${files.length} files of the code (e.g. ${files.slice(0, 2).join(", ")})` : "",
     ].filter(Boolean);
     out.push(`${seen.join(" · ")} · applies to ${rule.globs.join(", ")}`);
+    const check = describeCheck(rule);
+    if (check) out.push(`Automatic check: ${check.replace(/\*\*/g, "")}`);
     out.push(rule.description);
     if (rule.code?.bad) out.push(`Avoid:\n\`\`\`\n${rule.code.bad}\n\`\`\``);
     if (rule.code?.good) out.push(`Prefer:\n\`\`\`\n${rule.code.good}\n\`\`\``);

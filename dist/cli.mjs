@@ -1,190 +1,9 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { existsSync as existsSync4, readFileSync as readFileSync5, rmSync as rmSync3 } from "node:fs";
+import { existsSync as existsSync5, readFileSync as readFileSync6, rmSync as rmSync4 } from "node:fs";
 import { basename as basename2, dirname as dirname3 } from "node:path";
-
-// src/store.ts
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-
-// src/errors.ts
-var GhostError = class extends Error {
-  hint;
-  code;
-  constructor(code, message, hint) {
-    super(message);
-    this.name = "GhostError";
-    this.code = code;
-    this.hint = hint;
-  }
-};
-function formatError(err) {
-  if (err instanceof GhostError) {
-    return `ghost: ${err.message}${err.hint ? `
-  hint: ${err.hint}` : ""}`;
-  }
-  const msg = err instanceof Error ? err.stack ?? err.message : String(err);
-  return `ghost: unexpected error: ${msg}
-  Please report this at https://github.com/Richie11747/ghost-reviewer/issues`;
-}
-
-// src/store.ts
-function paths(root) {
-  const dir = join(root, ".claude", "ghost");
-  const cache2 = join(dir, "cache");
-  return {
-    dir,
-    config: join(dir, "config.json"),
-    rulesJson: join(dir, "rules.json"),
-    rulesMd: join(dir, "rules.md"),
-    statsMd: join(dir, "stats.md"),
-    cache: cache2,
-    comments: join(cache2, "comments.jsonl"),
-    pending: join(cache2, "pending.jsonl"),
-    state: join(cache2, "state.json"),
-    batches: join(cache2, "batches"),
-    codeFiles: join(cache2, "code-files.json"),
-    codeBatches: join(cache2, "code-batches")
-  };
-}
-function readJson(file, fallback) {
-  if (!existsSync(file)) return fallback;
-  try {
-    return JSON.parse(readFileSync(file, "utf8"));
-  } catch (e) {
-    throw new GhostError("bad-json", `Could not parse ${file}: ${e.message}`, "Fix or delete the file and retry.");
-  }
-}
-function writeJson(file, data) {
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(data, null, 2) + "\n", "utf8");
-}
-function writeText(file, text) {
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, text, "utf8");
-}
-function readJsonl(file) {
-  if (!existsSync(file)) return [];
-  const out = [];
-  for (const line of readFileSync(file, "utf8").split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      out.push(JSON.parse(line));
-    } catch {
-    }
-  }
-  return out;
-}
-function writeJsonl(file, rows) {
-  writeText(file, rows.map((r) => JSON.stringify(r)).join("\n") + (rows.length ? "\n" : ""));
-}
-function appendJsonl(file, rows) {
-  if (!rows.length) return;
-  mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
-}
-function emptyRules(repo) {
-  return {
-    version: 1,
-    repo,
-    generatedAt: (/* @__PURE__ */ new Date(0)).toISOString(),
-    source: { prsScanned: 0, commentsKept: 0, lastMergedAt: null },
-    rules: []
-  };
-}
-function loadRules(p) {
-  const data = readJson(p.rulesJson, null);
-  if (data && data.version !== 1) {
-    throw new GhostError("rules-version", `Unsupported rules.json version ${String(data.version)}.`, "Update the ghost plugin.");
-  }
-  return data;
-}
-function requireRules(p) {
-  const rules = loadRules(p);
-  if (!rules || rules.rules.length === 0) {
-    throw new GhostError("no-rules", "No rules found in .claude/ghost/rules.json.", "Run /ghost:learn first.");
-  }
-  return rules;
-}
-function loadState(p, repo) {
-  return readJson(p.state, {
-    repo,
-    lastMergedAt: null,
-    processedPrs: [],
-    dropped: {},
-    fetchedAt: null
-  });
-}
-function loadComments(p) {
-  return readJsonl(p.comments);
-}
-
-// src/config.ts
-var DEFAULT_CONFIG = {
-  maxPrs: 200,
-  ignoreAuthors: [],
-  minOccurrences: 2,
-  hookMaxRules: 5,
-  baseBranch: null,
-  include: [],
-  exclude: ["**/package-lock.json", "**/yarn.lock", "**/pnpm-lock.yaml", "**/*.min.js", "**/dist/**", "**/vendor/**"],
-  batchSize: 120,
-  minCodeFiles: 3,
-  scanMaxFiles: 300,
-  scanLinesPerFile: 150,
-  scanBatchLines: 3500
-};
-function loadConfig(p) {
-  const user = readJson(p.config, {});
-  return { ...DEFAULT_CONFIG, ...user };
-}
-
-// src/diff.ts
-import { readFileSync as readFileSync2, statSync } from "node:fs";
-import { join as join2 } from "node:path";
-
-// src/exec.ts
-import { spawn } from "node:child_process";
-function run(cmd, args, opts = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd: opts.cwd, windowsHide: true });
-    const out = [];
-    const err = [];
-    child.stdout.on("data", (d) => out.push(d));
-    child.stderr.on("data", (d) => err.push(d));
-    child.on("error", (e) => {
-      if (e.code === "ENOENT") {
-        reject(missingTool(cmd));
-      } else {
-        reject(e);
-      }
-    });
-    child.on("close", (code) => {
-      resolve({
-        code: code ?? 1,
-        stdout: Buffer.concat(out).toString("utf8"),
-        stderr: Buffer.concat(err).toString("utf8")
-      });
-    });
-    if (opts.input !== void 0) child.stdin.end(opts.input);
-    else child.stdin.end();
-  });
-}
-function missingTool(cmd) {
-  if (cmd === "gh") {
-    return new GhostError(
-      "gh-missing",
-      "GitHub CLI (gh) is not installed or not on PATH.",
-      "Install it from https://cli.github.com and run `gh auth login`."
-    );
-  }
-  if (cmd === "git") {
-    return new GhostError("git-missing", "git is not installed or not on PATH.", "Install git from https://git-scm.com.");
-  }
-  return new GhostError("tool-missing", `Required tool "${cmd}" was not found on PATH.`);
-}
-var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/glob.ts
 var cache = /* @__PURE__ */ new Map();
@@ -309,6 +128,351 @@ function deriveGlobs(paths2) {
   }
   return out;
 }
+
+// src/check.ts
+var MAX_PATTERN_LENGTH = 300;
+var MAX_LINE_LENGTH = 2e3;
+function checkProblem(check) {
+  const { forbid, require: require2 } = check;
+  if (forbid === void 0 === (require2 === void 0)) return 'needs exactly one of "forbid" or "require"';
+  const pattern = forbid ?? require2;
+  if (typeof pattern !== "string" || !pattern.trim()) return "pattern must be a non-empty string";
+  if (pattern.length > MAX_PATTERN_LENGTH) return `pattern longer than ${MAX_PATTERN_LENGTH} characters`;
+  let re;
+  try {
+    re = new RegExp(pattern, check.ignoreCase ? "im" : "m");
+  } catch (e) {
+    return `invalid regex: ${e.message}`;
+  }
+  if (re.test("")) return "pattern matches an empty string, so it can't tell good code from bad";
+  if (/\([^)]*[+*][^)]*\)[+*{]/.test(pattern)) return "nested quantifiers like (a+)+ risk catastrophic backtracking";
+  return null;
+}
+var cache2 = /* @__PURE__ */ new Map();
+function compile(check) {
+  const pattern = check.forbid ?? check.require ?? "";
+  const key = `${check.ignoreCase ? "i" : ""}|${check.forbid !== void 0 ? "f" : "r"}|${pattern}`;
+  let re = cache2.get(key);
+  if (re === void 0) {
+    re = checkProblem(check) ? null : new RegExp(pattern, check.ignoreCase ? "im" : "m");
+    cache2.set(key, re);
+  }
+  return re;
+}
+function checksFor(path, rules) {
+  return rules.filter((r) => r.status === "active" && r.check && compile(r.check) && matchAny(path, r.globs));
+}
+var IGNORE_LINE = /ghost-ignore(?!-file)\b:?\s*([A-Za-z0-9_,\s-]*)/;
+var IGNORE_FILE = /ghost-ignore-file\b:?\s*([A-Za-z0-9_,\s-]*)/g;
+function idsOf(list) {
+  return (list ?? "").split(/[\s,]+/).filter(Boolean);
+}
+function lineIgnores(text, ruleId) {
+  const m = text?.match(IGNORE_LINE);
+  if (!m) return false;
+  const ids = idsOf(m[1]);
+  return ids.length === 0 || ids.includes(ruleId);
+}
+function fileIgnores(text, ruleId) {
+  for (const m of text.matchAll(IGNORE_FILE)) {
+    const ids = idsOf(m[1]);
+    if (ids.length === 0 || ids.includes(ruleId)) return true;
+  }
+  return false;
+}
+function fromDiff(f, content) {
+  const added = [];
+  for (const h of f.hunks) {
+    let prev;
+    for (const l of h.lines) {
+      if (l.type === "+" && l.newLine !== void 0) added.push({ line: l.newLine, text: l.text, prev });
+      if (l.type !== "-") prev = l.text;
+    }
+  }
+  return { path: f.path, added, isNew: f.status === "added", content };
+}
+function checkChange(input, rules) {
+  const out = [];
+  const applicable = checksFor(input.path, rules);
+  if (!applicable.length) return out;
+  const whole = input.content ?? input.added.map((a) => a.text).join("\n");
+  for (const rule of applicable) {
+    const check = rule.check;
+    const re = compile(check);
+    if (fileIgnores(whole, rule.id)) continue;
+    const base = { ruleId: rule.id, title: rule.title, severity: check.severity, path: input.path, message: check.message?.trim() || rule.title };
+    if (check.forbid !== void 0) {
+      for (const a of input.added) {
+        const text = a.text.length > MAX_LINE_LENGTH ? a.text.slice(0, MAX_LINE_LENGTH) : a.text;
+        if (!re.test(text)) continue;
+        if (lineIgnores(a.text, rule.id) || lineIgnores(a.prev, rule.id)) continue;
+        out.push({ ...base, line: a.line, text: a.text.trim().slice(0, 200) });
+      }
+    } else if (input.isNew || check.allFiles && input.content !== void 0) {
+      if (whole.trim() && !re.test(whole)) out.push({ ...base, line: 1, text: null });
+    }
+  }
+  return out.sort((a, b) => a.line - b.line || a.ruleId.localeCompare(b.ruleId));
+}
+function measureCheck(check, files) {
+  const re = compile(check);
+  if (!re) return { files: 0, conforming: 0 };
+  let conforming = 0;
+  for (const f of files) {
+    if (check.forbid !== void 0) {
+      const bad = f.content.split(/\r?\n/).some((l) => re.test(l.length > MAX_LINE_LENGTH ? l.slice(0, MAX_LINE_LENGTH) : l) && !IGNORE_LINE.test(l));
+      if (!bad) conforming++;
+    } else if (re.test(f.content)) conforming++;
+  }
+  return { files: files.length, conforming };
+}
+function severityFor(measured, threshold, minFiles = 3) {
+  if (!measured || measured.files < minFiles) return "warning";
+  return measured.conforming / measured.files >= threshold ? "error" : "warning";
+}
+function summarize(violations, files, rulesWithChecks) {
+  return {
+    files,
+    rulesWithChecks,
+    errors: violations.filter((v) => v.severity === "error").length,
+    warnings: violations.filter((v) => v.severity === "warning").length
+  };
+}
+var plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+function formatText(violations, s, what) {
+  if (!s.rulesWithChecks) {
+    return `ghost check: no enforceable team rules yet (${what}). Learn some with /ghost:learn --from-code.
+`;
+  }
+  if (!violations.length) return `ghost check: \u2713 ${plural(s.files, "changed file")} pass ${plural(s.rulesWithChecks, "team rule check")} (${what})
+`;
+  const out = [];
+  let file = "";
+  for (const v of violations) {
+    if (v.path !== file) {
+      file = v.path;
+      out.push(file === violations[0].path ? v.path : `
+${v.path}`);
+    }
+    out.push(`  ${String(v.line).padStart(4)}  ${v.severity === "error" ? "error  " : "warning"}  ${v.message}  [${v.ruleId}]`);
+    if (v.text) out.push(`        \u2502 ${v.text}`);
+  }
+  out.push("", `ghost check: ${plural(s.errors, "error")}, ${plural(s.warnings, "warning")} in ${plural(s.files, "changed file")} (${what})`);
+  if (s.errors) {
+    out.push(
+      "Fix them, or mark a deliberate exception in the code: `ghost-ignore: <rule-id> (reason)`.",
+      "Skip once: `git push --no-verify`. Turn a rule into a warning: `ghost-reviewer advise <rule-id>`."
+    );
+  }
+  return out.join("\n") + "\n";
+}
+function ghEscape(s, prop = false) {
+  let out = s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+  if (prop) out = out.replace(/:/g, "%3A").replace(/,/g, "%2C");
+  return out;
+}
+function formatGithub(violations, s, what) {
+  const lines = violations.map(
+    (v) => `::${v.severity} file=${ghEscape(v.path, true)},line=${v.line},title=${ghEscape(`ghost: ${v.ruleId}`, true)}::${ghEscape(v.message)}`
+  );
+  lines.push(`ghost check: ${plural(s.errors, "error")}, ${plural(s.warnings, "warning")} in ${plural(s.files, "changed file")} (${what})`);
+  return lines.join("\n") + "\n";
+}
+function formatJson(violations, s, what) {
+  return JSON.stringify({ checked: what, summary: s, violations }, null, 2) + "\n";
+}
+function shouldFail(s, failOn) {
+  if (failOn === "never") return false;
+  return failOn === "warning" ? s.errors + s.warnings > 0 : s.errors > 0;
+}
+
+// src/enforce.ts
+import { chmodSync, copyFileSync, existsSync as existsSync2, readFileSync as readFileSync3, renameSync, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join3, resolve } from "node:path";
+
+// src/store.ts
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+// src/errors.ts
+var GhostError = class extends Error {
+  hint;
+  code;
+  constructor(code, message, hint) {
+    super(message);
+    this.name = "GhostError";
+    this.code = code;
+    this.hint = hint;
+  }
+};
+function formatError(err) {
+  if (err instanceof GhostError) {
+    return `ghost: ${err.message}${err.hint ? `
+  hint: ${err.hint}` : ""}`;
+  }
+  const msg = err instanceof Error ? err.stack ?? err.message : String(err);
+  return `ghost: unexpected error: ${msg}
+  Please report this at https://github.com/Richie11747/ghost-reviewer/issues`;
+}
+
+// src/store.ts
+function paths(root) {
+  const dir = join(root, ".claude", "ghost");
+  const cache3 = join(dir, "cache");
+  return {
+    dir,
+    config: join(dir, "config.json"),
+    rulesJson: join(dir, "rules.json"),
+    rulesMd: join(dir, "rules.md"),
+    statsMd: join(dir, "stats.md"),
+    cache: cache3,
+    comments: join(cache3, "comments.jsonl"),
+    pending: join(cache3, "pending.jsonl"),
+    state: join(cache3, "state.json"),
+    batches: join(cache3, "batches"),
+    codeFiles: join(cache3, "code-files.json"),
+    codeBatches: join(cache3, "code-batches")
+  };
+}
+function readJson(file, fallback) {
+  if (!existsSync(file)) return fallback;
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch (e) {
+    throw new GhostError("bad-json", `Could not parse ${file}: ${e.message}`, "Fix or delete the file and retry.");
+  }
+}
+function writeJson(file, data) {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(data, null, 2) + "\n", "utf8");
+}
+function writeText(file, text) {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, text, "utf8");
+}
+function readJsonl(file) {
+  if (!existsSync(file)) return [];
+  const out = [];
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      out.push(JSON.parse(line));
+    } catch {
+    }
+  }
+  return out;
+}
+function writeJsonl(file, rows) {
+  writeText(file, rows.map((r) => JSON.stringify(r)).join("\n") + (rows.length ? "\n" : ""));
+}
+function appendJsonl(file, rows) {
+  if (!rows.length) return;
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+}
+function emptyRules(repo) {
+  return {
+    version: 1,
+    repo,
+    generatedAt: (/* @__PURE__ */ new Date(0)).toISOString(),
+    source: { prsScanned: 0, commentsKept: 0, lastMergedAt: null },
+    rules: []
+  };
+}
+function loadRules(p) {
+  const data = readJson(p.rulesJson, null);
+  if (data && data.version !== 1) {
+    throw new GhostError("rules-version", `Unsupported rules.json version ${String(data.version)}.`, "Update the ghost plugin.");
+  }
+  return data;
+}
+function requireRules(p) {
+  const rules = loadRules(p);
+  if (!rules || rules.rules.length === 0) {
+    throw new GhostError("no-rules", "No rules found in .claude/ghost/rules.json.", "Run /ghost:learn first.");
+  }
+  return rules;
+}
+function loadState(p, repo) {
+  return readJson(p.state, {
+    repo,
+    lastMergedAt: null,
+    processedPrs: [],
+    dropped: {},
+    fetchedAt: null
+  });
+}
+function loadComments(p) {
+  return readJsonl(p.comments);
+}
+
+// src/config.ts
+var DEFAULT_CONFIG = {
+  maxPrs: 200,
+  ignoreAuthors: [],
+  minOccurrences: 2,
+  hookMaxRules: 5,
+  baseBranch: null,
+  include: [],
+  exclude: ["**/package-lock.json", "**/yarn.lock", "**/pnpm-lock.yaml", "**/*.min.js", "**/dist/**", "**/vendor/**"],
+  batchSize: 120,
+  minCodeFiles: 3,
+  scanMaxFiles: 300,
+  scanLinesPerFile: 150,
+  scanBatchLines: 3500,
+  failOn: "error",
+  enforceThreshold: 0.95
+};
+function loadConfig(p) {
+  const user = readJson(p.config, {});
+  return { ...DEFAULT_CONFIG, ...user };
+}
+
+// src/diff.ts
+import { readFileSync as readFileSync2, statSync } from "node:fs";
+import { join as join2 } from "node:path";
+
+// src/exec.ts
+import { spawn } from "node:child_process";
+function run(cmd, args, opts = {}) {
+  return new Promise((resolve2, reject) => {
+    const child = spawn(cmd, args, { cwd: opts.cwd, windowsHide: true });
+    const out = [];
+    const err = [];
+    child.stdout.on("data", (d) => out.push(d));
+    child.stderr.on("data", (d) => err.push(d));
+    child.on("error", (e) => {
+      if (e.code === "ENOENT") {
+        reject(missingTool(cmd));
+      } else {
+        reject(e);
+      }
+    });
+    child.on("close", (code) => {
+      resolve2({
+        code: code ?? 1,
+        stdout: Buffer.concat(out).toString("utf8"),
+        stderr: Buffer.concat(err).toString("utf8")
+      });
+    });
+    if (opts.input !== void 0) child.stdin.end(opts.input);
+    else child.stdin.end();
+  });
+}
+function missingTool(cmd) {
+  if (cmd === "gh") {
+    return new GhostError(
+      "gh-missing",
+      "GitHub CLI (gh) is not installed or not on PATH.",
+      "Install it from https://cli.github.com and run `gh auth login`."
+    );
+  }
+  if (cmd === "git") {
+    return new GhostError("git-missing", "git is not installed or not on PATH.", "Install git from https://git-scm.com.");
+  }
+  return new GhostError("tool-missing", `Required tool "${cmd}" was not found on PATH.`);
+}
+var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // src/filter.ts
 var KNOWN_BOTS = /* @__PURE__ */ new Set([
@@ -436,6 +600,7 @@ function validateClusterFile(data, source = "clusters") {
     }
     if (op.globs !== void 0 && (!Array.isArray(op.globs) || op.globs.some((g) => typeof g !== "string"))) fail(`${at}.globs must be an array of strings`);
     if (op.code !== void 0 && (typeof op.code !== "object" || op.code === null)) fail(`${at}.code must be an object {bad, good}`);
+    if (op.check !== void 0 && (typeof op.check !== "object" || op.check === null || Array.isArray(op.check))) fail(`${at}.check must be an object {"forbid"|"require": "regex", ...}`);
     if (!op.commentIds?.length && !op.codeRefs?.length) fail(`${at} needs "commentIds" (from review batches) or "codeRefs" (from code batches)`);
   });
   return { ops };
@@ -467,10 +632,12 @@ function cleanCode(code) {
   return out.bad || out.good ? out : void 0;
 }
 function applyOps(file, ops, ctx) {
-  const report = { created: [], updated: [], dedupedIntoExisting: [], unknownCommentIds: [], unknownCodeRefs: [], skipped: [] };
+  const report = { created: [], updated: [], dedupedIntoExisting: [], unknownCommentIds: [], unknownCodeRefs: [], skipped: [], badChecks: [], checks: [] };
+  const touched = /* @__PURE__ */ new Set();
   const rules = file.rules.map((r) => {
     const copy = { ...r, evidence: [...r.evidence], globs: [...r.globs] };
     if (r.codeEvidence) copy.codeEvidence = [...r.codeEvidence];
+    if (r.check) copy.check = { ...r.check };
     return copy;
   });
   const byId = new Map(rules.map((r) => [r.id, r]));
@@ -516,7 +683,10 @@ function applyOps(file, ops, ctx) {
       if (op.description?.trim()) target.description = op.description.trim();
       const code2 = cleanCode(op.code);
       if (code2 && !target.code) target.code = code2;
+      const check2 = cleanCheck(op, report);
+      if (check2 && !target.check?.pinned) target.check = check2;
       if (!report.updated.includes(target.id)) report.updated.push(target.id);
+      touched.add(target.id);
       continue;
     }
     if (!op.title || !op.description) {
@@ -540,12 +710,41 @@ function applyOps(file, ops, ctx) {
     if (codeEvidence.length) rule.codeEvidence = codeEvidence;
     const code = cleanCode(op.code);
     if (code) rule.code = code;
+    const check = cleanCheck(op, report);
+    if (check) rule.check = check;
     rules.push(rule);
+    touched.add(rule.id);
     byId.set(rule.id, rule);
     report.created.push(rule.id);
   }
   const recomputed = rules.map((r) => recompute(r, ctx));
+  for (const r of recomputed) {
+    if (!r.check || !touched.has(r.id)) continue;
+    measureInto(r, ctx);
+    if (r.check.measured) report.checks.push({ id: r.id, severity: r.check.severity, files: r.check.measured.files, conforming: r.check.measured.conforming });
+  }
   return { file: { ...file, rules: sortRules(recomputed), generatedAt: ctx.now.toISOString() }, report };
+}
+function cleanCheck(op, report) {
+  if (!op.check) return void 0;
+  const problem = checkProblem(op.check);
+  if (problem) {
+    report.badChecks.push({ id: op.id, problem });
+    return void 0;
+  }
+  const out = { severity: "warning" };
+  if (typeof op.check.forbid === "string") out.forbid = op.check.forbid;
+  if (typeof op.check.require === "string") out.require = op.check.require;
+  if (op.check.ignoreCase === true) out.ignoreCase = true;
+  if (op.check.allFiles === true) out.allFiles = true;
+  if (typeof op.check.message === "string" && op.check.message.trim()) out.message = op.check.message.trim();
+  return out;
+}
+function measureInto(rule, ctx) {
+  if (!rule.check || !ctx.measure) return;
+  const m = ctx.measure(rule.globs, rule.check);
+  rule.check.measured = { files: m.files, conforming: m.conforming, at: ctx.now.toISOString().slice(0, 10) };
+  if (!rule.check.pinned) rule.check.severity = severityFor(m, ctx.enforceThreshold ?? 0.95);
 }
 function dedupeEvidence(evidence) {
   const seen = /* @__PURE__ */ new Map();
@@ -642,7 +841,8 @@ function rulesIndex(file) {
   return rules.map((r) => {
     const files = codeFileCount(r);
     const seen = [r.occurrences ? `${r.occurrences}x in reviews` : "", files ? `${files} files in code` : ""].filter(Boolean).join(", ");
-    return `- ${r.id} | ${r.title} | ${r.globs.join(", ")} | ${seen}${r.status === "candidate" ? " (candidate)" : ""}`;
+    const check = r.check ? ` | check: ${r.check.forbid !== void 0 ? "forbid" : "require"} (${r.check.severity})` : "";
+    return `- ${r.id} | ${r.title} | ${r.globs.join(", ")} | ${seen}${check}${r.status === "candidate" ? " (candidate)" : ""}`;
   }).join("\n");
 }
 
@@ -671,6 +871,16 @@ function provenance(rule) {
   if (files) parts.push(`followed in ${files} file${files === 1 ? "" : "s"} of the code`);
   return parts.join(" \xB7 ");
 }
+function describeCheck(rule) {
+  const c = rule.check;
+  if (!c) return null;
+  const pat = (c.forbid ?? c.require ?? "").replace(/`/g, "'");
+  const what = c.forbid !== void 0 ? `forbids \`${pat}\` in added lines` : `${c.allFiles ? "changed" : "new"} files must match \`${pat}\``;
+  const level = c.severity === "error" ? "**enforced** (blocks edits, pushes and CI)" : "advisory (reported, never blocks)";
+  const m = c.measured;
+  const measured = m ? ` \xB7 ${m.files ? Math.round(m.conforming / m.files * 100) : 0}% of ${m.files} existing files conform (${m.at})` : "";
+  return `${what} \xB7 ${level}${c.pinned ? ", pinned" : ""}${measured}`;
+}
 function renderRule(rule, index) {
   const lines = [
     `### ${index}. ${rule.title}`,
@@ -681,6 +891,8 @@ function renderRule(rule, index) {
     "",
     rule.description
   ];
+  const check = describeCheck(rule);
+  if (check) lines.push("", `**Automatic check:** ${check}`);
   if (rule.code?.bad || rule.code?.good) {
     const lang = langOf(rule.globs);
     if (rule.code.bad) lines.push("", "Avoid:", "", fence(rule.code.bad, lang));
@@ -829,6 +1041,24 @@ async function collectDiff(root, opts) {
   }
   return { description: `${base} (merge-base ${mergeBase.slice(0, 8)}) + uncommitted + untracked`, files };
 }
+var EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+async function collectRange(root, from, to) {
+  const out = await git(root, ["diff", from, to, ...DIFF_FLAGS]);
+  if (out === null) throw new GhostError("git-diff", `git diff ${from}..${to} failed.`, "Check that both commits exist locally (git fetch).");
+  const label = from === EMPTY_TREE ? `all files at ${to.slice(0, 8)}` : `${from.slice(0, 8)}..${to.slice(0, 8)}`;
+  return { description: label, files: parseUnifiedDiff(out) };
+}
+async function showFile(root, rev, path) {
+  return git(root, ["show", `${rev}:${path}`]);
+}
+async function mergeBaseWith(root, rev, base) {
+  try {
+    const b = await resolveBase(root, base);
+    return (await git(root, ["merge-base", rev, b]))?.trim() || null;
+  } catch {
+    return null;
+  }
+}
 async function collectPrDiff(root, pr) {
   const view = await run("gh", ["pr", "view", String(pr), "--json", "number,title,author,url,state,baseRefName"], { cwd: root });
   if (view.code !== 0) {
@@ -897,6 +1127,8 @@ function buildReviewContext(files, rulesFile, opts) {
       files2.length ? `followed in ${files2.length} files of the code (e.g. ${files2.slice(0, 2).join(", ")})` : ""
     ].filter(Boolean);
     out.push(`${seen.join(" \xB7 ")} \xB7 applies to ${rule.globs.join(", ")}`);
+    const check = describeCheck(rule);
+    if (check) out.push(`Automatic check: ${check.replace(/\*\*/g, "")}`);
     out.push(rule.description);
     if (rule.code?.bad) out.push(`Avoid:
 \`\`\`
@@ -935,9 +1167,172 @@ function personaSection(login, rulesFile, comments) {
   return out;
 }
 
+// src/version.ts
+var VERSION = "0.4.0";
+
+// src/enforce.ts
+var ZERO = /^0+$/;
+async function revExists(root, rev) {
+  return (await run("git", ["cat-file", "-e", `${rev}^{commit}`], { cwd: root })).code === 0;
+}
+async function firstUnpushedParent(root, sha) {
+  const remotes = await run("git", ["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"], { cwd: root });
+  if (remotes.code !== 0 || !remotes.stdout.trim()) return null;
+  const list = await run("git", ["rev-list", "--topo-order", "--reverse", sha, "--not", "--remotes"], { cwd: root });
+  if (list.code !== 0) return null;
+  const oldest = list.stdout.split("\n")[0]?.trim();
+  if (!oldest) return sha;
+  const parent = await run("git", ["rev-parse", "--verify", "--quiet", `${oldest}^`], { cwd: root });
+  return parent.code === 0 ? parent.stdout.trim() : EMPTY_TREE;
+}
+async function collectPush(root, stdin, base) {
+  const files = /* @__PURE__ */ new Map();
+  const parts = [];
+  let to = null;
+  for (const line of stdin.split(/\r?\n/)) {
+    const [, localSha, , remoteSha] = line.trim().split(/\s+/);
+    if (!localSha || ZERO.test(localSha)) continue;
+    let from = remoteSha && !ZERO.test(remoteSha) && await revExists(root, remoteSha) ? remoteSha : null;
+    from ??= await firstUnpushedParent(root, localSha);
+    from ??= await mergeBaseWith(root, localSha, base);
+    if (!from) {
+      parts.push(`${localSha.slice(0, 8)} (first push, nothing to compare against)`);
+      continue;
+    }
+    const diff = await collectRange(root, from, localSha);
+    for (const f of diff.files) files.set(f.path, f);
+    parts.push(diff.description);
+    to = localSha;
+  }
+  return { description: parts.length ? `push ${parts.join(", ")}` : "push (nothing to check)", files: [...files.values()], to };
+}
+async function runCheck(cwd, mode) {
+  const top = await run("git", ["rev-parse", "--show-toplevel"], { cwd });
+  if (top.code !== 0) throw new GhostError("not-a-repo", "Not inside a git repository.", "Run ghost-reviewer from your project folder.");
+  const root = top.stdout.trim();
+  const p = paths(root);
+  const cfg = loadConfig(p);
+  const rules = loadRules(p)?.rules ?? [];
+  const enforceable = rules.filter((r) => r.status === "active" && r.check);
+  const empty = (what) => ({ what, violations: [], summary: summarize([], 0, enforceable.length), failOn: cfg.failOn });
+  if (!enforceable.length) return empty(mode.kind === "pre-push" ? "push" : mode.kind);
+  let diff;
+  let contentAt;
+  if (mode.kind === "pre-push") {
+    const push = await collectPush(root, mode.stdin, cfg.baseBranch);
+    diff = push;
+    contentAt = (path) => push.to ? showFile(root, push.to, path) : Promise.resolve(null);
+  } else if (mode.kind === "range") {
+    diff = await collectRange(root, mode.from, mode.to);
+    contentAt = (path) => showFile(root, mode.to, path);
+  } else if (mode.kind === "staged") {
+    diff = await collectDiff(root, { staged: true });
+    contentAt = (path) => showFile(root, "", path);
+  } else {
+    diff = await collectDiff(root, { base: mode.base ?? cfg.baseBranch });
+    contentAt = async (path) => {
+      try {
+        return readFileSync3(join3(root, path), "utf8");
+      } catch {
+        return null;
+      }
+    };
+  }
+  const violations = [];
+  let checked = 0;
+  for (const f of diff.files) {
+    if (f.status === "deleted" || f.binary || f.path.startsWith(".claude/ghost/")) continue;
+    if (!f.hunks.some((h) => h.lines.some((l) => l.type === "+"))) continue;
+    checked++;
+    if (!checksFor(f.path, enforceable).length) continue;
+    const content = await contentAt(f.path) ?? void 0;
+    violations.push(...checkChange(fromDiff(f, content), enforceable));
+  }
+  violations.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+  return { what: diff.description, violations, summary: summarize(violations, checked, enforceable.length), failOn: cfg.failOn };
+}
+var HOOK_MARKER = "# ghost-reviewer pre-push hook";
+var BUNDLE = "ghost-reviewer.mjs";
+function prePushScript(version) {
+  return `#!/bin/sh
+${HOOK_MARKER} v${version}
+# Checks the commits you push against the team rules in .claude/ghost/rules.json (no network, no AI).
+# Skip once: git push --no-verify   (or: GHOST_SKIP=1 git push)
+# Remove:    ghost-reviewer uninstall-hook   (or /ghost:enforce uninstall)
+input=$(cat)
+hooks_dir=$(dirname "$0")
+if [ -x "$hooks_dir/pre-push.local" ]; then
+  printf '%s\\n' "$input" | "$hooks_dir/pre-push.local" "$@" || exit $?
+fi
+[ "$GHOST_SKIP" = "1" ] && exit 0
+if ! command -v node >/dev/null 2>&1; then
+  echo "ghost-reviewer: node not found, skipping team rule checks" >&2
+  exit 0
+fi
+printf '%s\\n' "$input" | node "$hooks_dir/${BUNDLE}" check --pre-push
+status=$?
+[ $status -eq 1 ] && exit 1
+[ $status -ne 0 ] && echo "ghost-reviewer: checks could not run (exit $status); not blocking the push" >&2
+exit 0
+`;
+}
+async function hooksDir(root) {
+  const r = await run("git", ["rev-parse", "--git-path", "hooks"], { cwd: root });
+  if (r.code !== 0) throw new GhostError("not-a-repo", "Not inside a git repository.");
+  return resolve(root, r.stdout.trim());
+}
+async function hookStatus(root) {
+  const dir = await hooksDir(root);
+  const script = join3(dir, "pre-push");
+  const text = existsSync2(script) ? readFileSync3(script, "utf8") : "";
+  const ours = text.includes(HOOK_MARKER);
+  const version = ours ? text.match(/pre-push hook v([\w.-]+)/)?.[1] ?? null : null;
+  return {
+    dir,
+    installed: ours && existsSync2(join3(dir, BUNDLE)),
+    version,
+    current: version === VERSION,
+    chained: existsSync2(join3(dir, "pre-push.local")),
+    foreign: Boolean(text) && !ours
+  };
+}
+async function installHook(root, cliBundle, force = false) {
+  const dir = await hooksDir(root);
+  const script = join3(dir, "pre-push");
+  const before = await hookStatus(root);
+  if (before.foreign) {
+    if (!force) {
+      throw new GhostError(
+        "hook-exists",
+        `A pre-push hook already exists at ${script} (not ghost's).`,
+        "Re-run with --force to keep it as pre-push.local and run it before ghost's check, or call `node .git/hooks/ghost-reviewer.mjs check --pre-push` from your hook manager."
+      );
+    }
+    renameSync(script, join3(dir, "pre-push.local"));
+  }
+  copyFileSync(cliBundle, join3(dir, BUNDLE));
+  writeFileSync2(script, prePushScript(VERSION), { encoding: "utf8" });
+  chmodSync(script, 493);
+  return hookStatus(root);
+}
+async function uninstallHook(root) {
+  const dir = await hooksDir(root);
+  const script = join3(dir, "pre-push");
+  const status = await hookStatus(root);
+  if (status.foreign || !existsSync2(script)) return { removed: false, restored: false };
+  rmSync(script, { force: true });
+  rmSync(join3(dir, BUNDLE), { force: true });
+  let restored = false;
+  if (status.chained) {
+    renameSync(join3(dir, "pre-push.local"), script);
+    restored = true;
+  }
+  return { removed: true, restored };
+}
+
 // src/doctor.ts
-import { existsSync as existsSync2, readFileSync as readFileSync3 } from "node:fs";
-import { dirname as dirname2, join as join3 } from "node:path";
+import { existsSync as existsSync3, readFileSync as readFileSync4 } from "node:fs";
+import { dirname as dirname2, join as join4 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/github.ts
@@ -1267,8 +1662,8 @@ async function tool(cmd, args, cwd) {
 function hookScript() {
   try {
     const here = dirname2(fileURLToPath(import.meta.url));
-    const candidate = join3(here, "hook.mjs");
-    return existsSync2(candidate) ? candidate : null;
+    const candidate = join4(here, "hook.mjs");
+    return existsSync3(candidate) ? candidate : null;
   } catch {
     return null;
   }
@@ -1276,7 +1671,7 @@ function hookScript() {
 async function timeHook(root, sample) {
   const script = hookScript();
   if (!script) return null;
-  const input = JSON.stringify({ session_id: `doctor-${Date.now()}`, cwd: root, tool_name: "Edit", tool_input: { file_path: join3(root, sample) } });
+  const input = JSON.stringify({ session_id: `doctor-${Date.now()}`, cwd: root, tool_name: "Edit", tool_input: { file_path: join4(root, sample) } });
   const times = [];
   for (let i = 0; i < 3; i++) {
     const t = process.hrtime.bigint();
@@ -1331,20 +1726,20 @@ ${auth.err}`;
     }
   }
   const p = paths(root);
-  if (existsSync2(p.config)) {
+  if (existsSync3(p.config)) {
     try {
-      JSON.parse(readFileSync3(p.config, "utf8"));
+      JSON.parse(readFileSync4(p.config, "utf8"));
       checks.push({ name: "config.json", status: "ok", detail: "valid" });
     } catch (e) {
       checks.push({ name: "config.json", status: "fail", detail: `invalid JSON: ${e.message}`, fix: `Fix or delete ${p.config}.` });
     }
   }
   let rules = null;
-  if (!existsSync2(p.rulesJson)) {
+  if (!existsSync3(p.rulesJson)) {
     checks.push({ name: "Team rules", status: "warn", detail: "no rules learned yet", fix: "Run `/ghost:learn` (from PR reviews) or `/ghost:learn --from-code` (from the code itself)." });
   } else {
     try {
-      rules = JSON.parse(readFileSync3(p.rulesJson, "utf8"));
+      rules = JSON.parse(readFileSync4(p.rulesJson, "utf8"));
       const active = rules.rules.filter((r) => r.status === "active").length;
       const candidates = rules.rules.filter((r) => r.status === "candidate").length;
       const ageDays = Math.floor((Date.now() - Date.parse(rules.generatedAt)) / 864e5);
@@ -1359,14 +1754,30 @@ ${auth.err}`;
   const pending = readJsonl(p.pending).length;
   if (pending) {
     checks.push({ name: "Learning queue", status: "warn", detail: `${pending} fetched comments not clustered yet`, fix: "A previous /ghost:learn was interrupted. Run `/ghost:learn` to finish it." });
-  } else if (existsSync2(p.state)) {
-    const state = JSON.parse(readFileSync3(p.state, "utf8"));
+  } else if (existsSync3(p.state)) {
+    const state = JSON.parse(readFileSync4(p.state, "utf8"));
     checks.push({ name: "Learning queue", status: "ok", detail: `empty; last fetch ${state.fetchedAt?.slice(0, 10) ?? "never"}` });
   }
-  if (!existsSync2(join3(p.dir, ".gitignore")) && existsSync2(p.cache)) {
+  if (!existsSync3(join4(p.dir, ".gitignore")) && existsSync3(p.cache)) {
     checks.push({ name: "Cache privacy", status: "warn", detail: ".claude/ghost/cache is not git-ignored", fix: 'Add "cache/" to .claude/ghost/.gitignore so raw comments are never committed.' });
   }
   if (rules && rules.rules.length) {
+    const live = rules.rules.filter((r) => r.status === "active" && r.check);
+    const blocking = live.filter((r) => r.check.severity === "error").length;
+    checks.push(
+      live.length ? { name: "Automatic checks", status: "ok", detail: `${blocking} enforced, ${live.length - blocking} advisory` } : { name: "Automatic checks", status: "warn", detail: "no rule has a machine check yet", fix: "Run `/ghost:learn --from-code`: Claude proposes regex checks, ghost measures them against your code." }
+    );
+    try {
+      const hook = await hookStatus(root);
+      if (!hook.installed) {
+        checks.push({ name: "Push protection", status: blocking ? "warn" : "ok", detail: "pre-push hook not installed", fix: blocking ? "Run `/ghost:enforce install` so pushes are checked." : void 0 });
+      } else if (!hook.current) {
+        checks.push({ name: "Push protection", status: "warn", detail: `pre-push hook v${hook.version ?? "?"} (plugin is v${VERSION})`, fix: "Run `/ghost:enforce install` again to upgrade it." });
+      } else {
+        checks.push({ name: "Push protection", status: "ok", detail: `pre-push hook v${hook.version}${hook.chained ? " (+ your previous hook)" : ""}` });
+      }
+    } catch {
+    }
     const active = rules.rules.find((r) => r.status === "active");
     const sample = active?.evidence.find((e) => e.path)?.path ?? active?.codeEvidence?.[0]?.path ?? "src/index.ts";
     const ms = await timeHook(root, sample);
@@ -1377,9 +1788,9 @@ ${auth.err}`;
 }
 
 // src/learn.ts
-import { existsSync as existsSync3, readdirSync, rmSync, mkdirSync as mkdirSync2 } from "node:fs";
+import { existsSync as existsSync4, readdirSync, rmSync as rmSync2, mkdirSync as mkdirSync2 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join as join4 } from "node:path";
+import { join as join5 } from "node:path";
 async function runFetch(args) {
   await ensureGh();
   const root = await gitRoot(args.cwd);
@@ -1387,7 +1798,7 @@ async function runFetch(args) {
   const p = paths(root);
   const cfg = loadConfig(p);
   const existingRules = loadRules(p);
-  if (!existsSync3(join4(p.dir, ".gitignore"))) writeText(join4(p.dir, ".gitignore"), "cache/\n");
+  if (!existsSync4(join5(p.dir, ".gitignore"))) writeText(join5(p.dir, ".gitignore"), "cache/\n");
   let state = loadState(p, repo.nameWithOwner);
   if (args.full || state.repo && state.repo !== repo.nameWithOwner) {
     if (state.repo !== repo.nameWithOwner) log(`cache belongs to ${state.repo}; starting fresh for ${repo.nameWithOwner}.`);
@@ -1427,8 +1838,8 @@ async function runFetch(args) {
   state.fetchedAt = (/* @__PURE__ */ new Date()).toISOString();
   writeJson(p.state, state);
   const batches = writeBatches(p, pending, cfg.batchSize);
-  const clustersDir = join4(tmpdir(), "ghost-reviewer", repo.nameWithOwner.replace(/[^A-Za-z0-9_.-]/g, "_"), "clusters");
-  rmSync(clustersDir, { recursive: true, force: true });
+  const clustersDir = join5(tmpdir(), "ghost-reviewer", repo.nameWithOwner.replace(/[^A-Za-z0-9_.-]/g, "_"), "clusters");
+  rmSync2(clustersDir, { recursive: true, force: true });
   mkdirSync2(clustersDir, { recursive: true });
   return {
     clustersDir,
@@ -1471,12 +1882,12 @@ function buildBatches(comments, size) {
   return out;
 }
 function writeBatches(p, pending, size) {
-  rmSync(p.batches, { recursive: true, force: true });
+  rmSync2(p.batches, { recursive: true, force: true });
   mkdirSync2(p.batches, { recursive: true });
   const batches = buildBatches(pending, Math.max(10, size));
   const files = [];
   batches.forEach((batch, i) => {
-    const file = join4(p.batches, `${String(i + 1).padStart(3, "0")}.md`);
+    const file = join5(p.batches, `${String(i + 1).padStart(3, "0")}.md`);
     const header = `# ghost-reviewer batch ${i + 1}/${batches.length} (${batch.length} comments)
 # Format: [comment-id] PR#number @reviewer path, then the comment, then "|" lines of the code it was left on.
 
@@ -1488,16 +1899,16 @@ function writeBatches(p, pending, size) {
 }
 function listBatches(p) {
   try {
-    return readdirSync(p.batches).filter((f) => f.endsWith(".md")).sort().map((f) => join4(p.batches, f));
+    return readdirSync(p.batches).filter((f) => f.endsWith(".md")).sort().map((f) => join5(p.batches, f));
   } catch {
     return [];
   }
 }
 
 // src/scan.ts
-import { mkdirSync as mkdirSync3, readdirSync as readdirSync2, readFileSync as readFileSync4, rmSync as rmSync2, statSync as statSync2 } from "node:fs";
+import { mkdirSync as mkdirSync3, readdirSync as readdirSync2, readFileSync as readFileSync5, rmSync as rmSync3, statSync as statSync2 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { basename, join as join5 } from "node:path";
+import { basename, join as join6 } from "node:path";
 var SOURCE_EXT = new Set(
   "ts tsx mts cts js jsx mjs cjs vue svelte astro py pyi go rs rb java kt kts scala groovy cs fs vb php swift m mm c h cc cpp cxx hpp hh dart ex exs erl hs clj lua pl r jl sql sh bash zsh ps1 psm1 tf hcl proto graphql gql css scss less sass html cshtml razor yml yaml toml gradle".split(" ")
 );
@@ -1591,11 +2002,40 @@ function formatFile(id, path, text, maxLines) {
   const range = all.length > shown.length ? `, showing 1-${shown.length}` : "";
   return { block: [`=== [${id}] ${path} (${all.length} lines${range})`, ...body].join("\n"), lines: all.length };
 }
+async function listSourceFiles(root, exclude) {
+  const ls = await run("git", ["ls-files", "-z"], { cwd: root });
+  if (ls.code !== 0) return [];
+  return ls.stdout.split("\0").filter(Boolean).map(normalizePath).filter((f) => isSourcePath(f, exclude));
+}
+function makeMeasurer(root, files, max = 1500) {
+  const contents = /* @__PURE__ */ new Map();
+  const read = (path) => {
+    if (!contents.has(path)) {
+      let text = null;
+      try {
+        const abs = join6(root, path);
+        if ((statSafe(abs)?.size ?? 0) <= MAX_FILE_BYTES) {
+          text = readFileSync5(abs, "utf8");
+          if (text.includes("\0") || looksGenerated(text)) text = null;
+        }
+      } catch {
+        text = null;
+      }
+      contents.set(path, text);
+    }
+    return contents.get(path);
+  };
+  return (globs, check) => {
+    const matching = sampleFiles(files.filter((f) => matchAny(f, globs)), max);
+    const texts = matching.map(read).filter((t) => t !== null).map((content) => ({ content }));
+    return measureCheck(check, texts);
+  };
+}
 async function runScan(args) {
   const root = await gitRoot(args.cwd);
   const p = paths(root);
   const cfg = loadConfig(p);
-  if (!statSafe(join5(p.dir, ".gitignore"))) writeText(join5(p.dir, ".gitignore"), "cache/\n");
+  if (!statSafe(join6(p.dir, ".gitignore"))) writeText(join6(p.dir, ".gitignore"), "cache/\n");
   const ls = await run("git", ["ls-files", "-z"], { cwd: root });
   if (ls.code !== 0) throw new GhostError("git-ls-files", "Could not list the repository's files.", ls.stderr.trim());
   const tracked = ls.stdout.split("\0").filter(Boolean).map(normalizePath);
@@ -1615,12 +2055,12 @@ async function runScan(args) {
   let skippedGenerated = 0;
   for (const path of candidates) {
     if (picked.length >= max) break;
-    const abs = join5(root, path);
+    const abs = join6(root, path);
     const size = statSafe(abs)?.size ?? 0;
     if (!size || size > MAX_FILE_BYTES) continue;
     let text;
     try {
-      text = readFileSync4(abs, "utf8");
+      text = readFileSync5(abs, "utf8");
     } catch {
       continue;
     }
@@ -1640,8 +2080,8 @@ async function runScan(args) {
     const ext = groupOf(f.path).split("|")[1];
     languages[ext] = (languages[ext] ?? 0) + 1;
   }
-  const clustersDir = join5(tmpdir2(), "ghost-reviewer", root.replace(/[^A-Za-z0-9_.-]/g, "_").slice(-80), "code-clusters");
-  rmSync2(clustersDir, { recursive: true, force: true });
+  const clustersDir = join6(tmpdir2(), "ghost-reviewer", root.replace(/[^A-Za-z0-9_.-]/g, "_").slice(-80), "code-clusters");
+  rmSync3(clustersDir, { recursive: true, force: true });
   mkdirSync3(clustersDir, { recursive: true });
   return {
     clustersDir,
@@ -1673,7 +2113,7 @@ function packBatches(blocks, budget) {
   return batches;
 }
 function writeScanBatches(p, files, cfg) {
-  rmSync2(p.codeBatches, { recursive: true, force: true });
+  rmSync3(p.codeBatches, { recursive: true, force: true });
   mkdirSync3(p.codeBatches, { recursive: true });
   const state = { scannedAt: (/* @__PURE__ */ new Date()).toISOString(), files: [] };
   const blocks = files.map((f, i) => {
@@ -1688,14 +2128,14 @@ function writeScanBatches(p, files, cfg) {
 # Format: "=== [file-id] path (N lines)", then numbered lines. Cite evidence as "path:line".
 
 `;
-    writeText(join5(p.codeBatches, `${String(i + 1).padStart(3, "0")}.md`), header + batch.join("\n\n") + "\n");
+    writeText(join6(p.codeBatches, `${String(i + 1).padStart(3, "0")}.md`), header + batch.join("\n\n") + "\n");
   });
   writeJson(p.codeFiles, state);
   return state;
 }
 function listCodeBatches(p) {
   try {
-    return readdirSync2(p.codeBatches).filter((f) => f.endsWith(".md")).sort().map((f) => join5(p.codeBatches, f));
+    return readdirSync2(p.codeBatches).filter((f) => f.endsWith(".md")).sort().map((f) => join6(p.codeBatches, f));
   } catch {
     return [];
   }
@@ -1709,7 +2149,7 @@ function statSafe(file) {
 }
 function readSnippet(root, path, line) {
   try {
-    const text = readFileSync4(join5(root, path), "utf8").replace(/\r\n?/g, "\n");
+    const text = readFileSync5(join6(root, path), "utf8").replace(/\r\n?/g, "\n");
     const l = text.split("\n")[line - 1]?.trim();
     if (!l) return void 0;
     return l.length > 160 ? l.slice(0, 160) + "\u2026" : l;
@@ -1975,6 +2415,18 @@ Commands:
         learn the conventions the code already follows (no network).
   merge <clusters.json> [--batch <batch.md>]
         Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
+        Proposed checks are validated and measured against the repo's existing code.
+
+Enforcement (deterministic, no network, no AI):
+  check [--base <branch> | --staged | --range <from>..<to> | --pre-push] [--format text|json|github]
+        [--fail-on error|warning|never]
+        Check what a change adds against the rules' checks. Exit 1 on violations, 2 if it can't run.
+  install-hook [--force] | uninstall-hook | hook-status
+        Git pre-push hook that runs \`check\` on every push (skip once with git push --no-verify).
+  measure
+        Re-measure every check against the current code and update which ones are enforced.
+  enforce <rule-id> | advise <rule-id>
+        Pin a rule's check to error (blocks) or warning (reports only).
   diff [--base <branch> | --staged | --pr <number>] [--as <reviewer>]
         Print the diff (local changes, or a GitHub PR) plus the learned rules that apply to it.
   doctor
@@ -2003,7 +2455,7 @@ var commands = {
     const cfg = loadConfig(p);
     let raw;
     try {
-      raw = JSON.parse(readFileSync5(file, "utf8"));
+      raw = JSON.parse(readFileSync6(file, "utf8"));
     } catch (e) {
       throw new GhostError("bad-clusters", `Cannot read ${file}: ${e.message}`, "Write valid JSON and retry.");
     }
@@ -2013,13 +2465,16 @@ var commands = {
     const scan = readJson(p.codeFiles, null);
     const root = dirname3(dirname3(p.dir));
     const current = loadRules(p) ?? emptyRules(state.repo || basename2(root));
+    const measure = clusters.ops.some((o) => o.check) ? makeMeasurer(root, await listSourceFiles(root, cfg.exclude)) : void 0;
     const { file: next, report } = applyOps(current, clusters.ops, {
       comments,
       now: /* @__PURE__ */ new Date(),
       minOccurrences: cfg.minOccurrences,
       minCodeFiles: cfg.minCodeFiles,
       codeFiles: new Map((scan?.files ?? []).map((f) => [f.path, f.lines])),
-      snippet: (path, line) => readSnippet(root, path, line)
+      snippet: (path, line) => readSnippet(root, path, line),
+      measure,
+      enforceThreshold: cfg.enforceThreshold
     });
     next.repo = state.repo || next.repo;
     next.source = {
@@ -2030,10 +2485,10 @@ var commands = {
     };
     saveRules(p, next);
     const batch = strFlag(args.flags, "batch");
-    const consumed = new Set(batch && existsSync4(batch) ? batchCommentIds(readFileSync5(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds ?? []));
+    const consumed = new Set(batch && existsSync5(batch) ? batchCommentIds(readFileSync6(batch, "utf8")) : clusters.ops.flatMap((o) => o.commentIds ?? []));
     const pending = readJsonl(p.pending).filter((c) => !consumed.has(c.id));
     writeJsonl(p.pending, pending);
-    if (batch && existsSync4(batch)) rmSync3(batch);
+    if (batch && existsSync5(batch)) rmSync4(batch);
     process.stdout.write(
       JSON.stringify(
         {
@@ -2072,7 +2527,7 @@ var commands = {
   async stats(args) {
     const p = await repoPaths();
     const rulesFile = requireRules(p);
-    const state = existsSync4(p.state) ? loadState(p, rulesFile.repo) : null;
+    const state = existsSync5(p.state) ? loadState(p, rulesFile.repo) : null;
     const md = renderStats({ rules: rulesFile, comments: loadComments(p), state, top: intFlag(args.flags, "top") });
     const out = strFlag(args.flags, "out") ?? p.statsMd;
     writeText(out, md);
@@ -2112,6 +2567,84 @@ var commands = {
     });
     process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
   },
+  async check(args) {
+    const range = strFlag(args.flags, "range");
+    let mode;
+    if (args.flags["pre-push"]) {
+      let stdin = "";
+      try {
+        stdin = readFileSync6(0, "utf8");
+      } catch {
+        stdin = "";
+      }
+      mode = { kind: "pre-push", stdin };
+    } else if (range) {
+      const m = range.match(/^(.+?)\.\.\.?(.+)$/);
+      if (!m) throw new GhostError("bad-flag", `--range must look like <from>..<to>, got "${range}".`);
+      mode = { kind: "range", from: m[1], to: m[2] };
+    } else if (args.flags.staged) mode = { kind: "staged" };
+    else mode = { kind: "working", base: strFlag(args.flags, "base") ?? null };
+    const result = await runCheck(process.cwd(), mode);
+    const format = strFlag(args.flags, "format") ?? (process.env.GITHUB_ACTIONS === "true" ? "github" : "text");
+    const failOn = strFlag(args.flags, "fail-on") ?? result.failOn;
+    if (!["error", "warning", "never"].includes(failOn)) throw new GhostError("bad-flag", `--fail-on must be error, warning or never.`);
+    const { violations, summary, what } = result;
+    const text = format === "json" ? formatJson(violations, summary, what) : format === "github" ? formatGithub(violations, summary, what) : formatText(violations, summary, what);
+    (format === "text" && args.flags["pre-push"] ? process.stderr : process.stdout).write(text);
+    if (shouldFail(summary, failOn)) process.exitCode = 1;
+  },
+  async measure() {
+    const root = await gitRoot(process.cwd());
+    const p = paths(root);
+    const cfg = loadConfig(p);
+    const file = requireRules(p);
+    const measure = makeMeasurer(root, await listSourceFiles(root, cfg.exclude));
+    const now = /* @__PURE__ */ new Date();
+    const rows = [];
+    for (const r of file.rules) {
+      if (!r.check) continue;
+      measureInto(r, { measure, now, enforceThreshold: cfg.enforceThreshold });
+      const m = r.check.measured;
+      const pct2 = m.files ? Math.round(m.conforming / m.files * 100) : 0;
+      rows.push(`${r.check.severity.padEnd(7)} ${String(pct2).padStart(3)}% of ${String(m.files).padStart(4)} files conform  ${r.id}${r.check.pinned ? " (pinned)" : ""}${r.status !== "active" ? ` [${r.status}]` : ""}`);
+    }
+    saveRules(p, file);
+    process.stdout.write(rows.length ? rows.join("\n") + "\n" : "No rules have checks yet. Run /ghost:learn --from-code.\n");
+  },
+  async enforce(args) {
+    await pinSeverity(args, "error");
+  },
+  async advise(args) {
+    await pinSeverity(args, "warning");
+  },
+  async "install-hook"(args) {
+    const root = await gitRoot(process.cwd());
+    const bundle = fileURLToPath2(import.meta.url);
+    if (!bundle.endsWith(".mjs")) throw new GhostError("not-built", "install-hook must run from the built CLI (dist/cli.mjs).", "Run `npm run build` first.");
+    const st = await installHook(root, bundle, args.flags.force === true);
+    const rules = loadRules(paths(root))?.rules ?? [];
+    const errors = rules.filter((r) => r.status === "active" && r.check?.severity === "error").length;
+    const warnings = rules.filter((r) => r.status === "active" && r.check?.severity === "warning").length;
+    process.stdout.write(
+      `Installed the ghost-reviewer pre-push hook v${st.version} in ${st.dir}${st.chained ? " (your previous hook runs first, as pre-push.local)" : ""}.
+Every push is checked against ${errors} blocking and ${warnings} advisory rule checks. Skip once with \`git push --no-verify\`.
+`
+    );
+  },
+  async "uninstall-hook"() {
+    const root = await gitRoot(process.cwd());
+    const r = await uninstallHook(root);
+    process.stdout.write(r.removed ? `Removed the ghost-reviewer pre-push hook${r.restored ? " and restored your previous hook" : ""}.
+` : "No ghost-reviewer pre-push hook installed.\n");
+  },
+  async "hook-status"() {
+    const st = await hookStatus(await gitRoot(process.cwd()));
+    process.stdout.write(JSON.stringify({ ...st, cliVersion: VERSION }, null, 2) + "\n");
+  },
+  async version() {
+    process.stdout.write(`${VERSION}
+`);
+  },
   async fetch(args) {
     const summary = await runFetch({
       cwd: process.cwd(),
@@ -2122,6 +2655,20 @@ var commands = {
     process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
   }
 };
+async function pinSeverity(args, severity) {
+  const id = args._[0];
+  if (!id) throw new GhostError("usage", `Usage: ghost ${severity === "error" ? "enforce" : "advise"} <rule-id>`);
+  const p = await repoPaths();
+  const file = requireRules(p);
+  const rule = file.rules.find((r) => r.id === id);
+  if (!rule) throw new GhostError("unknown-rule", `No rule with id "${id}".`, "Run `/ghost:rules` to list ids.");
+  if (!rule.check) throw new GhostError("no-check", `Rule "${id}" has no automatic check.`, "Only rules with a forbid/require pattern can be enforced. Add one in rules.json or re-run /ghost:learn.");
+  rule.check.severity = severity;
+  rule.check.pinned = true;
+  saveRules(p, file);
+  process.stdout.write(`${id}: ${severity === "error" ? "enforced (blocks pushes and CI)" : "advisory (reported, never blocks)"}
+`);
+}
 async function setStatus(args, status) {
   const id = args._[0];
   if (!id) throw new GhostError("usage", `Usage: ghost ${status === "muted" ? "mute" : "unmute"} <rule-id>`);
@@ -2140,6 +2687,11 @@ async function setStatus(args, status) {
 }
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.flags.version || args._[0] === "--version") {
+    process.stdout.write(`${VERSION}
+`);
+    return;
+  }
   const cmd = args._.shift();
   if (!cmd || cmd === "help" || args.flags.help) {
     process.stdout.write(HELP);
@@ -2151,7 +2703,7 @@ async function main() {
 }
 main().catch((err) => {
   process.stderr.write(formatError(err) + "\n");
-  process.exit(1);
+  process.exit(2);
 });
 export {
   intFlag,

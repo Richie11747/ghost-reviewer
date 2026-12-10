@@ -1,5 +1,5 @@
 {
-  "description": "ghost-reviewer: before Claude edits a file, inject the few team review rules whose globs match it (local file read only, no network).",
+  "description": "ghost-reviewer: before Claude edits a file, inject the team rules that apply to it; after the edit, run the rules' deterministic checks on what was added and send enforced violations back to Claude. Local files only, no network.",
   "hooks": {
     "PreToolUse": [
       {
@@ -8,7 +8,24 @@
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs"
+            ],
             "timeout": 5
           }
         ]

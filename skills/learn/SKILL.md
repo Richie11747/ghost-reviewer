@@ -147,7 +147,8 @@ Write the ops to `<clustersDir>/code-<batch-number>.json` with the Write tool, s
       "description": "API handlers return fail(...) from lib/result rather than throwing, so errors map to HTTP status in one place.",
       "globs": ["src/api/**/*.ts"],
       "codeRefs": ["src/api/users.ts:42", "src/api/orders.ts:17", "src/api/billing.ts:9"],
-      "code": { "good": "return fail(new NotFound(id));" }
+      "code": { "good": "return fail(new NotFound(id));" },
+      "check": { "forbid": "^\\s*throw new \\w*Error\\(", "message": "Return fail(...) from lib/result instead of throwing in a handler." }
     },
     { "op": "update", "id": "existing-rule-id", "codeRefs": ["src/api/users.ts:88"] }
   ]
@@ -161,6 +162,19 @@ Write the ops to `<clustersDir>/code-<batch-number>.json` with the Write tool, s
   alternative is obvious and the description says why it's avoided.
 - Prefer `update` when an existing rule (from reviews or an earlier batch) already covers the convention: code
   evidence then backs up what reviewers asked for.
+- `check` (optional, **add one whenever a regex can tell good code from bad reliably**): makes the rule
+  enforceable without a model, on every edit, push and CI run. Exactly one of:
+  - `"forbid": "<regex>"`: an added line matching it is a violation (e.g. `"\\bconsole\\.log\\("`,
+    `"^\\s*import .* from '\\.\\./\\.\\./"`, `"\\brequests\\.(get|post)\\("`),
+  - `"require": "<regex>"`: a **new** file whose content doesn't match it is a violation (e.g.
+    `"^from __future__ import annotations$"`, `"^// SPDX-License-Identifier:"`).
+  Optional `"message"` (what to do instead), `"ignoreCase": true`. JavaScript regex, multiline for `require`,
+  under 300 chars, must not match an empty string, no nested quantifiers. Keep it narrow: it should match the
+  anti-pattern, not the convention's legitimate neighbours (a forbid on `print\\(` must not hit `pprint(`).
+  Don't invent checks for conventions a regex can't capture (layering, naming intent): leave `check` out.
+  The CLI measures every check against the repo's existing files: only checks that ≥ 95% of matching files
+  already satisfy become **enforced** (errors); the rest stay advisory. The merge output lists each check's
+  severity and conformance under `checks`, and rejected ones under `badChecks` (fix and re-merge those).
 - `title` is an imperative instruction a developer can follow; `description` says what to do and why it helps.
 
 Merge each file like in step 3 (`merge "<clustersDir>/code-<n>.json" --batch "<batch-file>"`), fix and re-run
@@ -174,5 +188,7 @@ Read `.claude/ghost/rules.md` and give the user a short summary:
   and languages (scan summary),
 - number of active rules and candidates,
 - the top 5 rules by weight, each with its evidence (occurrences and main reviewer, or how many files follow it),
+- how many rules got an automatic check, and how many of those are enforced vs advisory; if any are enforced,
+  suggest `/ghost:enforce install` (pre-push hook) and the CI workflow from `/ghost:enforce ci`,
 - next steps: commit `.claude/ghost/rules.json` and `rules.md` so the whole team shares them; run
   `/ghost:review` before pushing; `/ghost:stats` for the team overview.

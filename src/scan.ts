@@ -2,6 +2,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { loadConfig, type GhostConfig } from "./config.ts";
+import { measureCheck } from "./check.ts";
 import { GhostError } from "./errors.ts";
 import { run } from "./exec.ts";
 import { gitRoot, log } from "./github.ts";
@@ -134,6 +135,42 @@ export function formatFile(id: string, path: string, text: string, maxLines: num
   });
   const range = all.length > shown.length ? `, showing 1-${shown.length}` : "";
   return { block: [`=== [${id}] ${path} (${all.length} lines${range})`, ...body].join("\n"), lines: all.length };
+}
+
+/** Tracked, hand-written source files of the repo (what checks are measured against). */
+export async function listSourceFiles(root: string, exclude: readonly string[]): Promise<string[]> {
+  const ls = await run("git", ["ls-files", "-z"], { cwd: root });
+  if (ls.code !== 0) return [];
+  return ls.stdout.split("\0").filter(Boolean).map(normalizePath).filter((f) => isSourcePath(f, exclude));
+}
+
+/**
+ * Builds a `measure` function for merge: reads up to `max` matching files per check (a deterministic
+ * stratified sample on big repos), caching contents across checks.
+ */
+export function makeMeasurer(root: string, files: readonly string[], max = 1500) {
+  const contents = new Map<string, string | null>();
+  const read = (path: string): string | null => {
+    if (!contents.has(path)) {
+      let text: string | null = null;
+      try {
+        const abs = join(root, path);
+        if ((statSafe(abs)?.size ?? 0) <= MAX_FILE_BYTES) {
+          text = readFileSync(abs, "utf8");
+          if (text.includes("\0") || looksGenerated(text)) text = null;
+        }
+      } catch {
+        text = null;
+      }
+      contents.set(path, text);
+    }
+    return contents.get(path)!;
+  };
+  return (globs: readonly string[], check: Parameters<typeof measureCheck>[0]) => {
+    const matching = sampleFiles(files.filter((f) => matchAny(f, globs)), max);
+    const texts = matching.map(read).filter((t): t is string => t !== null).map((content) => ({ content }));
+    return measureCheck(check, texts);
+  };
 }
 
 export interface ScanArgs {

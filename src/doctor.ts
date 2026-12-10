@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { hookStatus } from "./enforce.ts";
 import { GhostError } from "./errors.ts";
+import { VERSION } from "./version.ts";
 import { run } from "./exec.ts";
 import { detectRepo } from "./github.ts";
 import { paths, readJsonl } from "./store.ts";
@@ -174,6 +176,25 @@ export async function runDoctor(cwd: string): Promise<Check[]> {
   }
 
   if (rules && rules.rules.length) {
+    const live = rules.rules.filter((r) => r.status === "active" && r.check);
+    const blocking = live.filter((r) => r.check!.severity === "error").length;
+    checks.push(
+      live.length
+        ? { name: "Automatic checks", status: "ok", detail: `${blocking} enforced, ${live.length - blocking} advisory` }
+        : { name: "Automatic checks", status: "warn", detail: "no rule has a machine check yet", fix: "Run `/ghost:learn --from-code`: Claude proposes regex checks, ghost measures them against your code." },
+    );
+    try {
+      const hook = await hookStatus(root);
+      if (!hook.installed) {
+        checks.push({ name: "Push protection", status: blocking ? "warn" : "ok", detail: "pre-push hook not installed", fix: blocking ? "Run `/ghost:enforce install` so pushes are checked." : undefined });
+      } else if (!hook.current) {
+        checks.push({ name: "Push protection", status: "warn", detail: `pre-push hook v${hook.version ?? "?"} (plugin is v${VERSION})`, fix: "Run `/ghost:enforce install` again to upgrade it." });
+      } else {
+        checks.push({ name: "Push protection", status: "ok", detail: `pre-push hook v${hook.version}${hook.chained ? " (+ your previous hook)" : ""}` });
+      }
+    } catch {
+      // not fatal for doctor
+    }
     const active = rules.rules.find((r) => r.status === "active");
     const sample = active?.evidence.find((e) => e.path)?.path ?? active?.codeEvidence?.[0]?.path ?? "src/index.ts";
     const ms = await timeHook(root, sample);

@@ -1,3 +1,4 @@
+import { checkProblem, severityFor } from "./check.ts";
 import { GhostError } from "./errors.ts";
 import { cleanBody } from "./filter.ts";
 import { deriveGlobs, normalizePath } from "./glob.ts";
@@ -31,6 +32,10 @@ export interface MergeContext {
   codeFiles?: ReadonlyMap<string, number>;
   /** Reads the line at path:line, for rules.md evidence. */
   snippet?: (path: string, line: number) => string | undefined;
+  /** Measures a check against the repo's existing files that match `globs`. */
+  measure?: (globs: readonly string[], check: NonNullable<Rule["check"]>) => { files: number; conforming: number };
+  /** Share of measured files that must conform for a check to be enforced as an error (default 0.95). */
+  enforceThreshold?: number;
 }
 
 export interface MergeReport {
@@ -40,6 +45,10 @@ export interface MergeReport {
   unknownCommentIds: string[];
   unknownCodeRefs: string[];
   skipped: Array<{ id: string; reason: string }>;
+  /** Proposed checks that were rejected, and why. */
+  badChecks: Array<{ id: string; problem: string }>;
+  /** Checks measured against the code: severity and how many files already conform. */
+  checks: Array<{ id: string; severity: "error" | "warning"; files: number; conforming: number }>;
 }
 
 export function slugify(s: string): string {
@@ -99,6 +108,7 @@ export function validateClusterFile(data: unknown, source = "clusters"): Cluster
     }
     if (op.globs !== undefined && (!Array.isArray(op.globs) || op.globs.some((g) => typeof g !== "string"))) fail(`${at}.globs must be an array of strings`);
     if (op.code !== undefined && (typeof op.code !== "object" || op.code === null)) fail(`${at}.code must be an object {bad, good}`);
+    if (op.check !== undefined && (typeof op.check !== "object" || op.check === null || Array.isArray(op.check))) fail(`${at}.check must be an object {"forbid"|"require": "regex", ...}`);
     if (!op.commentIds?.length && !op.codeRefs?.length) fail(`${at} needs "commentIds" (from review batches) or "codeRefs" (from code batches)`);
   });
   return { ops };
@@ -137,10 +147,12 @@ function cleanCode(code: ClusterOp["code"]): Rule["code"] | undefined {
 }
 
 export function applyOps(file: RulesFile, ops: readonly ClusterOp[], ctx: MergeContext): { file: RulesFile; report: MergeReport } {
-  const report: MergeReport = { created: [], updated: [], dedupedIntoExisting: [], unknownCommentIds: [], unknownCodeRefs: [], skipped: [] };
+  const report: MergeReport = { created: [], updated: [], dedupedIntoExisting: [], unknownCommentIds: [], unknownCodeRefs: [], skipped: [], badChecks: [], checks: [] };
+  const touched = new Set<string>();
   const rules: Rule[] = file.rules.map((r) => {
     const copy: Rule = { ...r, evidence: [...r.evidence], globs: [...r.globs] };
     if (r.codeEvidence) copy.codeEvidence = [...r.codeEvidence];
+    if (r.check) copy.check = { ...r.check };
     return copy;
   });
   const byId = new Map(rules.map((r) => [r.id, r]));
@@ -189,7 +201,10 @@ export function applyOps(file: RulesFile, ops: readonly ClusterOp[], ctx: MergeC
       if (op.description?.trim()) target.description = op.description.trim();
       const code = cleanCode(op.code);
       if (code && !target.code) target.code = code;
+      const check = cleanCheck(op, report);
+      if (check && !target.check?.pinned) target.check = check;
       if (!report.updated.includes(target.id)) report.updated.push(target.id);
+      touched.add(target.id);
       continue;
     }
 
@@ -214,13 +229,45 @@ export function applyOps(file: RulesFile, ops: readonly ClusterOp[], ctx: MergeC
     if (codeEvidence.length) rule.codeEvidence = codeEvidence;
     const code = cleanCode(op.code);
     if (code) rule.code = code;
+    const check = cleanCheck(op, report);
+    if (check) rule.check = check;
     rules.push(rule);
+    touched.add(rule.id);
     byId.set(rule.id, rule);
     report.created.push(rule.id);
   }
 
   const recomputed = rules.map((r) => recompute(r, ctx));
+  for (const r of recomputed) {
+    if (!r.check || !touched.has(r.id)) continue;
+    measureInto(r, ctx);
+    if (r.check.measured) report.checks.push({ id: r.id, severity: r.check.severity, files: r.check.measured.files, conforming: r.check.measured.conforming });
+  }
   return { file: { ...file, rules: sortRules(recomputed), generatedAt: ctx.now.toISOString() }, report };
+}
+
+function cleanCheck(op: ClusterOp, report: MergeReport): Rule["check"] | undefined {
+  if (!op.check) return undefined;
+  const problem = checkProblem(op.check);
+  if (problem) {
+    report.badChecks.push({ id: op.id, problem });
+    return undefined;
+  }
+  const out: NonNullable<Rule["check"]> = { severity: "warning" };
+  if (typeof op.check.forbid === "string") out.forbid = op.check.forbid;
+  if (typeof op.check.require === "string") out.require = op.check.require;
+  if (op.check.ignoreCase === true) out.ignoreCase = true;
+  if (op.check.allFiles === true) out.allFiles = true;
+  if (typeof op.check.message === "string" && op.check.message.trim()) out.message = op.check.message.trim();
+  return out;
+}
+
+/** Measures a rule's check against the code and derives its severity (unless pinned by a human). */
+export function measureInto(rule: Rule, ctx: Pick<MergeContext, "measure" | "now" | "enforceThreshold">): void {
+  if (!rule.check || !ctx.measure) return;
+  const m = ctx.measure(rule.globs, rule.check);
+  rule.check.measured = { files: m.files, conforming: m.conforming, at: ctx.now.toISOString().slice(0, 10) };
+  if (!rule.check.pinned) rule.check.severity = severityFor(m, ctx.enforceThreshold ?? 0.95);
 }
 
 function dedupeEvidence(evidence: readonly EvidenceRef[]): EvidenceRef[] {
@@ -340,7 +387,8 @@ export function rulesIndex(file: RulesFile | null): string {
     .map((r) => {
       const files = codeFileCount(r);
       const seen = [r.occurrences ? `${r.occurrences}x in reviews` : "", files ? `${files} files in code` : ""].filter(Boolean).join(", ");
-      return `- ${r.id} | ${r.title} | ${r.globs.join(", ")} | ${seen}${r.status === "candidate" ? " (candidate)" : ""}`;
+      const check = r.check ? ` | check: ${r.check.forbid !== undefined ? "forbid" : "require"} (${r.check.severity})` : "";
+      return `- ${r.id} | ${r.title} | ${r.globs.join(", ")} | ${seen}${check}${r.status === "candidate" ? " (candidate)" : ""}`;
     })
     .join("\n");
 }

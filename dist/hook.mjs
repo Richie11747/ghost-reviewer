@@ -100,6 +100,85 @@ function matchAny(path, globs) {
   return globs.some((g) => globToRegExp(g).test(p));
 }
 
+// src/check.ts
+var MAX_PATTERN_LENGTH = 300;
+var MAX_LINE_LENGTH = 2e3;
+function checkProblem(check) {
+  const { forbid, require: require2 } = check;
+  if (forbid === void 0 === (require2 === void 0)) return 'needs exactly one of "forbid" or "require"';
+  const pattern = forbid ?? require2;
+  if (typeof pattern !== "string" || !pattern.trim()) return "pattern must be a non-empty string";
+  if (pattern.length > MAX_PATTERN_LENGTH) return `pattern longer than ${MAX_PATTERN_LENGTH} characters`;
+  let re;
+  try {
+    re = new RegExp(pattern, check.ignoreCase ? "im" : "m");
+  } catch (e) {
+    return `invalid regex: ${e.message}`;
+  }
+  if (re.test("")) return "pattern matches an empty string, so it can't tell good code from bad";
+  if (/\([^)]*[+*][^)]*\)[+*{]/.test(pattern)) return "nested quantifiers like (a+)+ risk catastrophic backtracking";
+  return null;
+}
+var cache2 = /* @__PURE__ */ new Map();
+function compile(check) {
+  const pattern = check.forbid ?? check.require ?? "";
+  const key = `${check.ignoreCase ? "i" : ""}|${check.forbid !== void 0 ? "f" : "r"}|${pattern}`;
+  let re = cache2.get(key);
+  if (re === void 0) {
+    re = checkProblem(check) ? null : new RegExp(pattern, check.ignoreCase ? "im" : "m");
+    cache2.set(key, re);
+  }
+  return re;
+}
+function checksFor(path, rules) {
+  return rules.filter((r) => r.status === "active" && r.check && compile(r.check) && matchAny(path, r.globs));
+}
+var IGNORE_LINE = /ghost-ignore(?!-file)\b:?\s*([A-Za-z0-9_,\s-]*)/;
+var IGNORE_FILE = /ghost-ignore-file\b:?\s*([A-Za-z0-9_,\s-]*)/g;
+function idsOf(list) {
+  return (list ?? "").split(/[\s,]+/).filter(Boolean);
+}
+function lineIgnores(text, ruleId) {
+  const m = text?.match(IGNORE_LINE);
+  if (!m) return false;
+  const ids = idsOf(m[1]);
+  return ids.length === 0 || ids.includes(ruleId);
+}
+function fileIgnores(text, ruleId) {
+  for (const m of text.matchAll(IGNORE_FILE)) {
+    const ids = idsOf(m[1]);
+    if (ids.length === 0 || ids.includes(ruleId)) return true;
+  }
+  return false;
+}
+function addedLines(text, firstLine = 1, before) {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  return lines.map((t, i) => ({ line: firstLine + i, text: t, prev: i === 0 ? before : lines[i - 1] }));
+}
+function checkChange(input, rules) {
+  const out = [];
+  const applicable = checksFor(input.path, rules);
+  if (!applicable.length) return out;
+  const whole = input.content ?? input.added.map((a) => a.text).join("\n");
+  for (const rule of applicable) {
+    const check = rule.check;
+    const re = compile(check);
+    if (fileIgnores(whole, rule.id)) continue;
+    const base = { ruleId: rule.id, title: rule.title, severity: check.severity, path: input.path, message: check.message?.trim() || rule.title };
+    if (check.forbid !== void 0) {
+      for (const a of input.added) {
+        const text = a.text.length > MAX_LINE_LENGTH ? a.text.slice(0, MAX_LINE_LENGTH) : a.text;
+        if (!re.test(text)) continue;
+        if (lineIgnores(a.text, rule.id) || lineIgnores(a.prev, rule.id)) continue;
+        out.push({ ...base, line: a.line, text: a.text.trim().slice(0, 200) });
+      }
+    } else if (input.isNew || check.allFiles && input.content !== void 0) {
+      if (whole.trim() && !re.test(whole)) out.push({ ...base, line: 1, text: null });
+    }
+  }
+  return out.sort((a, b) => a.line - b.line || a.ruleId.localeCompare(b.ruleId));
+}
+
 // src/hook.ts
 var RULES_REL = join(".claude", "ghost", "rules.json");
 var MAX_CONTEXT_CHARS = 2e3;
@@ -133,7 +212,8 @@ function formatContext(relPath, rules) {
     }
     const files = new Set((r.codeEvidence ?? []).map((c) => c.path));
     if (files.size) seen.push(`followed in ${files.size} files, e.g. ${[...files][0]}`);
-    lines.push(`${i + 1}. ${r.title}: ${r.description} (${seen.join("; ")})`);
+    const enforced = r.check?.severity === "error" ? " [checked automatically: violations block the edit and the push]" : "";
+    lines.push(`${i + 1}. ${r.title}: ${r.description} (${seen.join("; ")})${enforced}`);
     const bad = oneLine(r.code?.bad);
     const good = oneLine(r.code?.good);
     if (bad && good) lines.push(`   Avoid \`${bad}\` \u2192 prefer \`${good}\``);
@@ -188,7 +268,7 @@ function markInjected(sessionId, key, stateDir) {
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(file, JSON.stringify(seen));
 }
-function runHook(input, env = {}) {
+function target(input, env) {
   const raw = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
   if (!raw) return null;
   const base = input.cwd ?? env.projectDir ?? process.cwd();
@@ -198,9 +278,17 @@ function runHook(input, env = {}) {
   const relPath = normalizePath(relative(root, file));
   if (!relPath || relPath.startsWith("../") || relPath.startsWith(".claude/")) return null;
   const rulesFile = JSON.parse(readFileSync(join(root, RULES_REL), "utf8"));
-  const rules = selectRules(rulesFile.rules ?? [], relPath, maxRules(root));
-  if (!rules.length) return null;
+  return { file, root, relPath, rules: rulesFile.rules ?? [] };
+}
+function runHook(input, env = {}) {
+  if (input.hook_event_name === "PostToolUse") return runPostHook(input, env);
+  const t = target(input, env);
+  if (!t) return null;
+  const { file, root, relPath } = t;
   const stateDir = env.stateDir ?? join(tmpdir(), "ghost-reviewer");
+  if (!existsSync(file) && checksFor(relPath, t.rules).length) markInjected(input.session_id, `new::${relPath}`, stateDir);
+  const rules = selectRules(t.rules, relPath, maxRules(root));
+  if (!rules.length) return null;
   const key = `${relPath}::${rules.map((r) => r.id).join(",")}`;
   if (alreadyInjected(input.session_id, key, stateDir)) return null;
   markInjected(input.session_id, key, stateDir);
@@ -208,6 +296,53 @@ function runHook(input, env = {}) {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
       additionalContext: formatContext(relPath, rules)
+    }
+  });
+}
+function locate(content, piece) {
+  const idx = piece ? content.indexOf(piece) : -1;
+  if (idx < 0) return addedLines(piece, 1);
+  const before = content.slice(0, idx);
+  const line = before.split("\n").length;
+  const prevLine = before.split("\n").slice(-2, -1)[0];
+  return addedLines(piece, line, before.endsWith("\n") ? prevLine : void 0);
+}
+function formatViolations(relPath, violations) {
+  const lines = violations.map((v) => `- ${relPath}:${v.line} [${v.ruleId}] ${v.message}${v.text ? `
+    > ${v.text}` : ""}`);
+  return lines.join("\n");
+}
+function runPostHook(input, env = {}) {
+  const t = target(input, env);
+  if (!t || !checksFor(t.relPath, t.rules).length) return null;
+  let content;
+  try {
+    content = readFileSync(t.file, "utf8").replace(/\r\n?/g, "\n");
+  } catch {
+    return null;
+  }
+  const ti = input.tool_input ?? {};
+  const pieces = input.tool_name === "Write" && typeof ti.content === "string" ? [content] : input.tool_name === "MultiEdit" ? (ti.edits ?? []).map((e) => e.new_string ?? "").filter(Boolean) : typeof ti.new_string === "string" ? [ti.new_string] : [];
+  if (!pieces.length) return null;
+  const stateDir = env.stateDir ?? join(tmpdir(), "ghost-reviewer");
+  const isNew = alreadyInjected(input.session_id, `new::${t.relPath}`, stateDir);
+  const added = pieces.flatMap((p) => locate(content, p.replace(/\r\n?/g, "\n")));
+  const violations = checkChange({ path: t.relPath, added, isNew, content }, t.rules);
+  if (!violations.length) return null;
+  const errors = violations.filter((v) => v.severity === "error");
+  const warnings = violations.filter((v) => v.severity === "warning");
+  if (errors.length) {
+    const reason = `[ghost-reviewer] This edit breaks ${errors.length === 1 ? "an enforced team rule" : `${errors.length} enforced team rules`} (learned from this repo's code and reviews; it would also fail the pre-push check):
+` + formatViolations(t.relPath, errors) + (warnings.length ? `
+Also (advisory):
+${formatViolations(t.relPath, warnings)}` : "") + "\nFix the code now. If this is a deliberate exception, keep it and add a comment `ghost-ignore: <rule-id> (reason)` on that line.";
+    return JSON.stringify({ decision: "block", reason });
+  }
+  return JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PostToolUse",
+      additionalContext: `[ghost-reviewer] Advisory team rules this edit doesn't follow (fix if reasonable):
+${formatViolations(t.relPath, warnings)}`
     }
   });
 }
@@ -225,7 +360,9 @@ if (process.argv[1] && /hook\.(mjs|ts|js)$/.test(process.argv[1])) main();
 export {
   findRulesRoot,
   formatContext,
+  formatViolations,
   pruneOldSessions,
   runHook,
+  runPostHook,
   selectRules
 };

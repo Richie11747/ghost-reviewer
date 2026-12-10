@@ -30,6 +30,18 @@ export function provenance(rule: Rule): string {
   return parts.join(" · ");
 }
 
+/** "forbids `print\(` in added lines · enforced · 98% of 120 files conform" */
+export function describeCheck(rule: Rule): string | null {
+  const c = rule.check;
+  if (!c) return null;
+  const pat = (c.forbid ?? c.require ?? "").replace(/`/g, "'");
+  const what = c.forbid !== undefined ? `forbids \`${pat}\` in added lines` : `${c.allFiles ? "changed" : "new"} files must match \`${pat}\``;
+  const level = c.severity === "error" ? "**enforced** (blocks edits, pushes and CI)" : "advisory (reported, never blocks)";
+  const m = c.measured;
+  const measured = m ? ` · ${m.files ? Math.round((m.conforming / m.files) * 100) : 0}% of ${m.files} existing files conform (${m.at})` : "";
+  return `${what} · ${level}${c.pinned ? ", pinned" : ""}${measured}`;
+}
+
 export function renderRule(rule: Rule, index: number): string {
   const lines = [
     `### ${index}. ${rule.title}`,
@@ -40,6 +52,8 @@ export function renderRule(rule: Rule, index: number): string {
     "",
     rule.description,
   ];
+  const check = describeCheck(rule);
+  if (check) lines.push("", `**Automatic check:** ${check}`);
   if (rule.code?.bad || rule.code?.good) {
     const lang = langOf(rule.globs);
     if (rule.code.bad) lines.push("", "Avoid:", "", fence(rule.code.bad, lang));

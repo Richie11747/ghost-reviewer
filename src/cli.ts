@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { formatGithub, formatJson, formatText, shouldFail } from "./check.ts";
+import { hookStatus, installHook, runCheck, uninstallHook, type CheckMode } from "./enforce.ts";
+import { VERSION } from "./version.ts";
 import { loadConfig } from "./config.ts";
 import { buildReviewContext, collectDiff, collectPrDiff } from "./diff.ts";
 import { renderDoctor, runDoctor } from "./doctor.ts";
 import { formatError, GhostError } from "./errors.ts";
 import { gitRoot } from "./github.ts";
 import { listBatches, runFetch } from "./learn.ts";
-import { applyOps, batchCommentIds, recompute, rulesIndex, sortRules, validateClusterFile } from "./merge.ts";
+import { applyOps, batchCommentIds, measureInto, recompute, rulesIndex, sortRules, validateClusterFile } from "./merge.ts";
 import { renderRulesMd } from "./render.ts";
-import { listCodeBatches, readSnippet, runScan } from "./scan.ts";
+import { listCodeBatches, listSourceFiles, makeMeasurer, readSnippet, runScan } from "./scan.ts";
 import { renderStats } from "./stats.ts";
 import {
   emptyRules,
@@ -86,6 +90,18 @@ Commands:
         learn the conventions the code already follows (no network).
   merge <clusters.json> [--batch <batch.md>]
         Merge Claude's clustering output into rules.json / rules.md (idempotent, no duplicates).
+        Proposed checks are validated and measured against the repo's existing code.
+
+Enforcement (deterministic, no network, no AI):
+  check [--base <branch> | --staged | --range <from>..<to> | --pre-push] [--format text|json|github]
+        [--fail-on error|warning|never]
+        Check what a change adds against the rules' checks. Exit 1 on violations, 2 if it can't run.
+  install-hook [--force] | uninstall-hook | hook-status
+        Git pre-push hook that runs \`check\` on every push (skip once with git push --no-verify).
+  measure
+        Re-measure every check against the current code and update which ones are enforced.
+  enforce <rule-id> | advise <rule-id>
+        Pin a rule's check to error (blocks) or warning (reports only).
   diff [--base <branch> | --staged | --pr <number>] [--as <reviewer>]
         Print the diff (local changes, or a GitHub PR) plus the learned rules that apply to it.
   doctor
@@ -129,6 +145,7 @@ const commands: Record<string, Handler> = {
     const scan = readJson<ScanState | null>(p.codeFiles, null);
     const root = dirname(dirname(p.dir));
     const current = loadRules(p) ?? emptyRules(state.repo || basename(root));
+    const measure = clusters.ops.some((o) => o.check) ? makeMeasurer(root, await listSourceFiles(root, cfg.exclude)) : undefined;
     const { file: next, report } = applyOps(current, clusters.ops, {
       comments,
       now: new Date(),
@@ -136,6 +153,8 @@ const commands: Record<string, Handler> = {
       minCodeFiles: cfg.minCodeFiles,
       codeFiles: new Map((scan?.files ?? []).map((f) => [f.path, f.lines])),
       snippet: (path, line) => readSnippet(root, path, line),
+      measure,
+      enforceThreshold: cfg.enforceThreshold,
     });
     next.repo = state.repo || next.repo;
     next.source = {
@@ -240,6 +259,90 @@ const commands: Record<string, Handler> = {
     process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
   },
 
+  async check(args) {
+    const range = strFlag(args.flags, "range");
+    let mode: CheckMode;
+    if (args.flags["pre-push"]) {
+      let stdin = "";
+      try {
+        stdin = readFileSync(0, "utf8");
+      } catch {
+        stdin = "";
+      }
+      mode = { kind: "pre-push", stdin };
+    } else if (range) {
+      const m = range.match(/^(.+?)\.\.\.?(.+)$/);
+      if (!m) throw new GhostError("bad-flag", `--range must look like <from>..<to>, got "${range}".`);
+      mode = { kind: "range", from: m[1]!, to: m[2]! };
+    } else if (args.flags.staged) mode = { kind: "staged" };
+    else mode = { kind: "working", base: strFlag(args.flags, "base") ?? null };
+
+    const result = await runCheck(process.cwd(), mode);
+    const format = strFlag(args.flags, "format") ?? (process.env.GITHUB_ACTIONS === "true" ? "github" : "text");
+    const failOn = (strFlag(args.flags, "fail-on") ?? result.failOn) as "error" | "warning" | "never";
+    if (!["error", "warning", "never"].includes(failOn)) throw new GhostError("bad-flag", `--fail-on must be error, warning or never.`);
+    const { violations, summary, what } = result;
+    const text = format === "json" ? formatJson(violations, summary, what) : format === "github" ? formatGithub(violations, summary, what) : formatText(violations, summary, what);
+    (format === "text" && args.flags["pre-push"] ? process.stderr : process.stdout).write(text);
+    if (shouldFail(summary, failOn)) process.exitCode = 1;
+  },
+
+  async measure() {
+    const root = await gitRoot(process.cwd());
+    const p = paths(root);
+    const cfg = loadConfig(p);
+    const file = requireRules(p);
+    const measure = makeMeasurer(root, await listSourceFiles(root, cfg.exclude));
+    const now = new Date();
+    const rows: string[] = [];
+    for (const r of file.rules) {
+      if (!r.check) continue;
+      measureInto(r, { measure, now, enforceThreshold: cfg.enforceThreshold });
+      const m = r.check.measured!;
+      const pct = m.files ? Math.round((m.conforming / m.files) * 100) : 0;
+      rows.push(`${r.check.severity.padEnd(7)} ${String(pct).padStart(3)}% of ${String(m.files).padStart(4)} files conform  ${r.id}${r.check.pinned ? " (pinned)" : ""}${r.status !== "active" ? ` [${r.status}]` : ""}`);
+    }
+    saveRules(p, file);
+    process.stdout.write(rows.length ? rows.join("\n") + "\n" : "No rules have checks yet. Run /ghost:learn --from-code.\n");
+  },
+
+  async enforce(args) {
+    await pinSeverity(args, "error");
+  },
+
+  async advise(args) {
+    await pinSeverity(args, "warning");
+  },
+
+  async "install-hook"(args) {
+    const root = await gitRoot(process.cwd());
+    const bundle = fileURLToPath(import.meta.url);
+    if (!bundle.endsWith(".mjs")) throw new GhostError("not-built", "install-hook must run from the built CLI (dist/cli.mjs).", "Run `npm run build` first.");
+    const st = await installHook(root, bundle, args.flags.force === true);
+    const rules = loadRules(paths(root))?.rules ?? [];
+    const errors = rules.filter((r) => r.status === "active" && r.check?.severity === "error").length;
+    const warnings = rules.filter((r) => r.status === "active" && r.check?.severity === "warning").length;
+    process.stdout.write(
+      `Installed the ghost-reviewer pre-push hook v${st.version} in ${st.dir}${st.chained ? " (your previous hook runs first, as pre-push.local)" : ""}.\n` +
+        `Every push is checked against ${errors} blocking and ${warnings} advisory rule checks. Skip once with \`git push --no-verify\`.\n`,
+    );
+  },
+
+  async "uninstall-hook"() {
+    const root = await gitRoot(process.cwd());
+    const r = await uninstallHook(root);
+    process.stdout.write(r.removed ? `Removed the ghost-reviewer pre-push hook${r.restored ? " and restored your previous hook" : ""}.\n` : "No ghost-reviewer pre-push hook installed.\n");
+  },
+
+  async "hook-status"() {
+    const st = await hookStatus(await gitRoot(process.cwd()));
+    process.stdout.write(JSON.stringify({ ...st, cliVersion: VERSION }, null, 2) + "\n");
+  },
+
+  async version() {
+    process.stdout.write(`${VERSION}\n`);
+  },
+
   async fetch(args) {
     const summary = await runFetch({
       cwd: process.cwd(),
@@ -250,6 +353,20 @@ const commands: Record<string, Handler> = {
     process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
   },
 };
+
+async function pinSeverity(args: ParsedArgs, severity: "error" | "warning"): Promise<void> {
+  const id = args._[0];
+  if (!id) throw new GhostError("usage", `Usage: ghost ${severity === "error" ? "enforce" : "advise"} <rule-id>`);
+  const p = await repoPaths();
+  const file = requireRules(p);
+  const rule = file.rules.find((r) => r.id === id);
+  if (!rule) throw new GhostError("unknown-rule", `No rule with id "${id}".`, "Run `/ghost:rules` to list ids.");
+  if (!rule.check) throw new GhostError("no-check", `Rule "${id}" has no automatic check.`, "Only rules with a forbid/require pattern can be enforced. Add one in rules.json or re-run /ghost:learn.");
+  rule.check.severity = severity;
+  rule.check.pinned = true;
+  saveRules(p, file);
+  process.stdout.write(`${id}: ${severity === "error" ? "enforced (blocks pushes and CI)" : "advisory (reported, never blocks)"}\n`);
+}
 
 async function setStatus(args: ParsedArgs, status: RuleStatus): Promise<void> {
   const id = args._[0];
@@ -269,6 +386,10 @@ async function setStatus(args: ParsedArgs, status: RuleStatus): Promise<void> {
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
+  if (args.flags.version || args._[0] === "--version") {
+    process.stdout.write(`${VERSION}\n`);
+    return;
+  }
   const cmd = args._.shift();
   if (!cmd || cmd === "help" || args.flags.help) {
     process.stdout.write(HELP);
@@ -281,5 +402,6 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   process.stderr.write(formatError(err) + "\n");
-  process.exit(1);
+  // 1 is reserved for "check found violations", so hooks can tell failures from findings.
+  process.exit(2);
 });

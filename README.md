@@ -29,6 +29,7 @@ evidence-backed rules (*"raised 14× by @martin and @eva in 11 PRs"*), and puts 
 |---|---|
 | 🧠 **`/ghost:learn`** | Mines review comments from the last N merged PRs, filters the noise, and has Claude group them into ranked rules → `.claude/ghost/rules.md` + `rules.json` |
 | 🧬 **`/ghost:learn --from-code`** | Reads a stratified sample of your source files and learns the conventions the code already follows (your helpers, error handling, layering, test style), each backed by `file:line` evidence. Works offline, no PR history needed. `--all` does both |
+| 🛡️ **`/ghost:enforce`** | Hard checks, no AI: rules get a `forbid`/`require` pattern, measured against your existing code, and the ones the code already follows **block** violations: right after Claude's edit, on `git push` (pre-push hook) and in CI (GitHub Action with inline annotations) |
 | 🔍 **`/ghost:review`** | Checks your diff (vs. base branch, or staged) against the rules for the files you touched: `file:line`, rule, why, fix. Optionally *in the voice of* a specific reviewer |
 | ✍️ **Edit hook** | When Claude is about to edit a file, the ≤5 most important rules for that path are slipped into its context. No network, ~90 ms |
 | 👀 **`/ghost:review --pr 123`** | Same check on a teammate's open pull request, downloaded with `gh`: review it against the team's rules before you approve |
@@ -77,6 +78,7 @@ npx ghost-reviewer doctor
 npx ghost-reviewer diff --base main   # changed lines + the learned rules that apply to them
 npx ghost-reviewer stats
 npx ghost-reviewer scan --only 'src/**'   # prepare code batches for learning
+npx ghost-reviewer check --base main      # enforce: exit 1 on violations
 ```
 
 Learning new rules needs the `/ghost:learn` skill (Claude does the clustering); everything that reads
@@ -180,6 +182,61 @@ And `/ghost:review --as lovelydinosaur` on a branch that imports a private modul
    **Fix:** remove the `.idea` line and add it to your global gitignore.
 ```
 
+## Enforcement: rules that actually check
+
+Learned rules are guidance. Rules with an **automatic check** are enforced, deterministically, everywhere:
+
+| Where | How | What happens on a violation |
+|---|---|---|
+| ✍️ While Claude edits | `PostToolUse` hook (part of the plugin, nothing to set up) | The edit is sent back to Claude with the rule and the line, so it fixes it right away |
+| ⬆️ On `git push` | `/ghost:enforce install` adds a pre-push hook | The push stops with `file:line`, rule and fix hint. `git push --no-verify` skips once |
+| ✅ In CI | `uses: Richie11747/ghost-reviewer@v0` (see below) | The job fails and the violations show up as annotations on the PR diff |
+| 🖥️ Anywhere | `npx ghost-reviewer check` | Exit code 1 (0 = clean, 2 = ghost couldn't run) |
+
+```
+src/api/users.ts
+    42  error    Return fail(...) from lib/result instead of throwing in a handler.  [handlers-return-result]
+        │ throw new NotFoundError(id);
+
+ghost check: 1 error, 0 warnings in 3 changed files (origin/main (merge-base 1a2b3c4d) + uncommitted + untracked)
+```
+
+**How a rule becomes enforceable.** While learning, Claude proposes a narrow regex for rules a pattern can
+capture: `"forbid"` (an added line must not match) or `"require"` (a new file must match). ghost validates it
+(compiles, can't match an empty string, no catastrophic backtracking) and **measures it against your existing
+code**. Only a check that ≥ 95% of the matching files already satisfy is *enforced*; the rest are *advisory*
+warnings. That keeps false positives out of your push path: a rule blocks only what the codebase itself
+already agrees on. `ghost-reviewer measure` re-measures; `enforce <id>` / `advise <id>` pin a rule either way.
+
+**Only new code is checked.** `forbid` looks at added lines, `require` at added files, so legacy code never
+blocks a push and there is no baseline to maintain. Deliberate exceptions are visible in the code:
+
+```python
+data = pickle.loads(blob)  # ghost-ignore: no-pickle (trusted internal cache)
+```
+
+`ghost-ignore` on the line or the line above silences that rule there (no id: every rule);
+`ghost-ignore-file: <rule-id>` anywhere in a file silences it for the file.
+
+**CI** (`.github/workflows/ghost.yml`, or let `/ghost:enforce ci` write it):
+
+```yaml
+name: ghost
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  team-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Richie11747/ghost-reviewer@v0
+        # with:
+        #   fail-on: warning   # also fail on advisory rules
+```
+
 ## How it works
 
 ```
@@ -262,7 +319,9 @@ Optional `.claude/ghost/config.json`:
   "exclude": ["**/package-lock.json", "**/dist/**"],
   "batchSize": 120,
   "minCodeFiles": 3,
-  "scanMaxFiles": 300
+  "scanMaxFiles": 300,
+  "failOn": "error",
+  "enforceThreshold": 0.95
 }
 ```
 
@@ -278,9 +337,11 @@ Optional `.claude/ghost/config.json`:
 | `minCodeFiles` | `3` | Distinct files a convention learned from code needs before it becomes active |
 | `scanMaxFiles` | `300` | Source files `--from-code` reads (a stratified sample when the repo is bigger) |
 | `scanLinesPerFile` | `150` | Lines shown per file to Claude |
+| `failOn` | `"error"` | `ghost check` fails on `error` (enforced rules), `warning` (any rule) or `never` |
+| `enforceThreshold` | `0.95` | Share of existing matching files that must already pass a check before it blocks |
 
 Command flags: `/ghost:learn [--prs N] [--full] [--repo owner/name]` · `/ghost:learn --from-code [--max-files N] [--only 'src/**']` · `/ghost:learn --all` ·
-`/ghost:review [--staged] [--base <branch>] [--pr <number>] [--as <login>]` · `/ghost:doctor` · `/ghost:stats [--top N] [--out file.md]`.
+`/ghost:review [--staged] [--base <branch>] [--pr <number>] [--as <login>]` · `/ghost:enforce [check | install | uninstall | status | ci | enforce <id> | advise <id> | measure]` · `/ghost:doctor` · `/ghost:stats [--top N] [--out file.md]`.
 
 ## Privacy
 
