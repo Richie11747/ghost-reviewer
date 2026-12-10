@@ -51,8 +51,13 @@ jobs:
         run: node dist/cli.mjs --help
       - name: Edit hook stays silent when no rules exist
         run: |
-          out=$(echo '{"session_id":"ci","hook_event_name":"PreToolUse","tool_name":"Edit","cwd":"'"$PWD"'","tool_input":{"file_path":"'"$PWD"'/src/cli.ts"}}' | node dist/hook.mjs)
+          empty=$(mktemp -d)
+          out=$(echo '{"session_id":"ci","hook_event_name":"PreToolUse","tool_name":"Edit","cwd":"'"$empty"'","tool_input":{"file_path":"'"$empty"'/a.ts"}}' | CLAUDE_PROJECT_DIR="$empty" node "$PWD/dist/hook.mjs")
           test -z "$out" || (echo "::error::unexpected hook output: $out" && exit 1)
+      - name: Edit hook injects this repo's own rules
+        run: |
+          out=$(echo '{"session_id":"ci","hook_event_name":"PreToolUse","tool_name":"Edit","cwd":"'"$PWD"'","tool_input":{"file_path":"'"$PWD"'/src/cli.ts"}}' | node dist/hook.mjs)
+          echo "$out" | grep -q "throw-ghost-error\|Throw GhostError" || (echo "::error::rules not injected: $out" && exit 1)
 
   # Dogfood the published GitHub Action (action.yml) against this repository.
   action:
